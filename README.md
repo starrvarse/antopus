@@ -585,6 +585,23 @@ Studio can stay open while your app runs. Tables and rows your app writes show u
 npm run bench
 ```
 
+### At scale: a million relational rows
+
+A stress test on a 4-core Linux box (ext4 SSD, durable WAL): **100,000 users → 600,000 posts → 300,000 comments ≈ 1,000,000 rows** in one file, with unique, B-tree and full-text indexes and cascade foreign keys.
+
+| At ~1M rows (1.75 GB file) | Result |
+| :--- | ---: |
+| Build the whole dataset (batched ORM writes, every commit durable) | ~1,300 rows / sec |
+| Point lookup by a unique field | **0.11 ms** |
+| Relational join — a user with its posts and their comments | **1.5 ms** |
+| Full-text search, a selective term (~0.1% of rows) | **6.7 ms** |
+| Full-text search, a term matching **all** 600k rows | ~8 s |
+| Cascade delete (user → posts → comments) | correct, atomic |
+
+Written by **four concurrent processes**, the counts came out exact with no data loss or corruption — and the wall-clock matched a single process (742 s vs 754 s), because writers take turns through the lock. Concurrency here buys **safety under contention, not write speed**.
+
+What the numbers teach: indexed and point reads stay in the low milliseconds at a million rows, while anything that must scan or rank the whole table — a non-selective search, a `GROUP BY`, an un-indexed sort over hundreds of thousands of rows — costs seconds. Index the columns you filter or sort on, and keep search terms selective.
+
 ---
 
 ## Architecture
