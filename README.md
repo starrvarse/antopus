@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/logo.svg" alt="LiteDB: the embedded database for TypeScript" width="720">
+<img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/logo.svg" alt="LiteDB: the embedded database for TypeScript" width="720">
 
 <p>
   <b>SQL, a typed ORM, documents, search, vectors, files and row-level security.</b><br>
@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/types-included-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript types included">
   <img src="https://img.shields.io/node/v/@bigsur/litedb?style=flat-square&color=339933&logo=node.js&logoColor=white" alt="node version">
   <img src="https://img.shields.io/npm/l/@bigsur/litedb?style=flat-square&color=64748B" alt="MIT license">
-  <a href="https://badge.socket.dev/npm/package/@bigsur/litedb/0.2.2"><img src="https://badge.socket.dev/npm/package/@bigsur/litedb/0.2.2" alt="Socket badge"></a>
+  <a href="https://badge.socket.dev/npm/package/@bigsur/litedb/0.2.3"><img src="https://badge.socket.dev/npm/package/@bigsur/litedb/0.2.3" alt="Socket badge"></a>
 </p>
 
 <p>
@@ -43,68 +43,68 @@ No `node-gyp`. No native binaries. No server to run. `npm install` and go.
 <table>
   <tr>
     <td width="33%" valign="top">
-      <img src="assets/icons/sql.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/sql.svg" width="34" height="34" alt=""><br>
       <b>SQL engine</b><br>
       <sub>Tables, indexes, constraints, aggregates, <code>GROUP BY</code>, functions, JSON paths, parameter binding.</sub>
     </td>
     <td width="33%" valign="top">
-      <img src="assets/icons/orm.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/orm.svg" width="34" height="34" alt=""><br>
       <b>Typed ORM, no codegen</b><br>
       <sub>A Prisma-style client from a plain TypeScript schema. The database follows the schema automatically.</sub>
     </td>
     <td width="33%" valign="top">
-      <img src="assets/icons/transactions.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/transactions.svg" width="34" height="34" alt=""><br>
       <b>Real transactions</b><br>
       <sub>All-or-nothing writes through a write-ahead log, crash recovery, <code>BEGIN / COMMIT / ROLLBACK</code>.</sub>
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <img src="assets/icons/documents.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/documents.svg" width="34" height="34" alt=""><br>
       <b>Document store</b><br>
       <sub>Schemaless JSON collections with MongoDB-style operators on the same ACID engine.</sub>
     </td>
     <td valign="top">
-      <img src="assets/icons/search.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/search.svg" width="34" height="34" alt=""><br>
       <b>Full-text search</b><br>
       <sub>Elasticsearch query DSL, BM25, analyzers, highlighting, aggregations, autocomplete.</sub>
     </td>
     <td valign="top">
-      <img src="assets/icons/vector.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/vector.svg" width="34" height="34" alt=""><br>
       <b>Vectors &amp; geo</b><br>
       <sub>Exact kNN, hybrid ranking (RRF), geo distance and bounding boxes, custom scoring.</sub>
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <img src="assets/icons/storage.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/storage.svg" width="34" height="34" alt=""><br>
       <b>Object storage</b><br>
       <sub>Buckets of files of any size, streaming, byte ranges, MD5 checks, and a mountable HTTP API.</sub>
     </td>
     <td valign="top">
-      <img src="assets/icons/security.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/security.svg" width="34" height="34" alt=""><br>
       <b>Row-level security</b><br>
       <sub>Multi-tenant policies enforced by the query engine, for tables and files alike.</sub>
     </td>
     <td valign="top">
-      <img src="assets/icons/studio.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/studio.svg" width="34" height="34" alt=""><br>
       <b>Studio</b><br>
       <sub>A built-in web console: browse and edit rows, run SQL, try search queries, manage files.</sub>
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <img src="assets/icons/processes.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/processes.svg" width="34" height="34" alt=""><br>
       <b>Multi-process safe</b><br>
       <sub>Several processes can share one file. Writers take turns, and readers see each other's commits.</sub>
     </td>
     <td valign="top">
-      <img src="assets/icons/zero.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/zero.svg" width="34" height="34" alt=""><br>
       <b>Zero dependencies</b><br>
       <sub>Pure TypeScript on Node built-ins. Nothing to compile, nothing to download at install time.</sub>
     </td>
     <td valign="top">
-      <img src="assets/icons/speed.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/speed.svg" width="34" height="34" alt=""><br>
       <b>Fast</b><br>
       <sub>~120k point lookups/sec on a file-backed database, with every write durable. <a href="#benchmarks">Numbers →</a></sub>
     </td>
@@ -638,7 +638,7 @@ npm run bench     # benchmarks
 
 <div align="center">
 <br>
-<img src="assets/icon.svg" width="40" alt="LiteDB">
+<img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icon.svg" width="40" alt="LiteDB">
 <br>
 <sub>Built from scratch in TypeScript. Zero dependencies.</sub>
 </div>
