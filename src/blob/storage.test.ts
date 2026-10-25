@@ -5,7 +5,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { Readable } from 'node:stream';
-import { LiteDB, CHUNK_SIZE, StorageError } from '../index.js';
+import { Antopus, CHUNK_SIZE, StorageError } from '../index.js';
 
 function bytes(len: number, seed: number): Uint8Array {
   const out = new Uint8Array(len);
@@ -28,7 +28,7 @@ async function collect(stream: Readable): Promise<Uint8Array> {
 }
 
 async function withBucket(name = 'b') {
-  const db = new LiteDB(':memory:');
+  const db = new Antopus(':memory:');
   await db.storage.createBucket(name);
   return { db, bucket: db.storage.bucket(name) };
 }
@@ -119,7 +119,7 @@ describe('Blob storage', () => {
   });
 
   test('manages buckets', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.storage.createBucket('one');
     await db.storage.createBucket('two');
     await assert.rejects(() => db.storage.createBucket('one'), /already exists/);
@@ -175,7 +175,7 @@ describe('Blob storage: metadata', () => {
 
 describe('Blob storage: listing', () => {
   test('lists files by prefix in key order, scoped to the bucket', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.storage.createBucket('docs');
     await db.storage.createBucket('docs2');
     const docs = db.storage.bucket('docs');
@@ -357,7 +357,7 @@ describe('Blob storage: checksums', () => {
 
 describe('Blob storage: access rules', () => {
   async function setup() {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.storage.createBucket('files');
     db.storage.policy({
       for: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
@@ -415,7 +415,7 @@ describe('Blob storage on disk', () => {
   let file: string;
 
   beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'litedb-blob-'));
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antopus-blob-'));
     file = path.join(dir, 'test.db');
   });
 
@@ -424,14 +424,14 @@ describe('Blob storage on disk', () => {
   });
 
   test('files, metadata and checksums survive close/reopen', async () => {
-    let db = new LiteDB({ path: file, bufferPoolSize: 32 });
+    let db = new Antopus({ path: file, bufferPoolSize: 32 });
     await db.storage.createBucket('media');
     const big = bytes(1_000_000, 9);
     await db.storage.bucket('media').upload('clips/a.bin', big, { contentType: 'video/webm', metadata: { camera: 'front' } });
     await db.storage.bucket('media').upload('clips/b.txt', 'small');
     await db.close();
 
-    db = new LiteDB({ path: file, bufferPoolSize: 32 });
+    db = new Antopus({ path: file, bufferPoolSize: 32 });
     const media = db.storage.bucket('media');
     const f = await media.download('clips/a.bin');
     assert.strictEqual(f!.contentType, 'video/webm');
@@ -443,7 +443,7 @@ describe('Blob storage on disk', () => {
   });
 
   test('completed storage operations survive a killed process (no close)', async () => {
-    const crashed = new LiteDB({ path: file, bufferPoolSize: 32 });
+    const crashed = new Antopus({ path: file, bufferPoolSize: 32 });
     await crashed.storage.createBucket('b');
     const big = bytes(900_000, 5);
     await crashed.storage.bucket('b').upload('video.bin', big, { contentType: 'video/mp4' });
@@ -452,7 +452,7 @@ describe('Blob storage on disk', () => {
     // Simulate the process being killed: release the file without flushing anything
     await (crashed as any).vfs.close();
 
-    const db = new LiteDB({ path: file, bufferPoolSize: 32 });
+    const db = new Antopus({ path: file, bufferPoolSize: 32 });
     const f = await db.storage.bucket('b').download('video.bin');
     assert.ok(f, 'upload must be on disk once upload() has resolved');
     assert.ok(Buffer.from(f.data).equals(Buffer.from(big)));
@@ -461,14 +461,14 @@ describe('Blob storage on disk', () => {
   });
 
   test('chunks orphaned by a crash are removed on the next open', async () => {
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.storage.createBucket('b');
     await db.storage.bucket('b').upload('keep', 'kept');
     // Simulate an upload that crashed after writing chunks but before committing
     await db.run('INSERT INTO _storage_chunks (id, data) VALUES (?, ?);', ['orphan-blob:00000000', bytes(100, 1)]);
     await db.close();
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     assert.strictEqual(new TextDecoder().decode((await db.storage.bucket('b').download('keep'))!.data), 'kept');
     const ids = (await db.query('SELECT id FROM _storage_chunks;')).rows.map(r => r.id);
     assert.strictEqual(ids.length, 1);
@@ -477,7 +477,7 @@ describe('Blob storage on disk', () => {
   });
 
   test('migrates files stored by the first storage version', async () => {
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec('CREATE TABLE _storage_buckets (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL);');
     await db.exec(
       'CREATE TABLE _storage_objects (id TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, content_type TEXT NOT NULL, size INTEGER NOT NULL, uploaded_at INTEGER NOT NULL);'
@@ -491,7 +491,7 @@ describe('Blob storage on disk', () => {
     await db.run('INSERT INTO _storage_data (id, data) VALUES (?, ?);', ['legacy\u0000docs/old.bin', old]);
     await db.close();
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     const f = await db.storage.bucket('legacy').download('docs/old.bin');
     assert.ok(f);
     assert.strictEqual(f.contentType, 'application/x-old');
@@ -508,7 +508,7 @@ describe('Large values on disk', () => {
   let file: string;
 
   beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'litedb-large-'));
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antopus-large-'));
     file = path.join(dir, 'test.db');
   });
 
@@ -518,14 +518,14 @@ describe('Large values on disk', () => {
 
   test('SQL rows and documents larger than a page are not lost', async () => {
     const longText = 'lorem ipsum '.repeat(2000); // ~24KB
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec('CREATE TABLE posts (id INTEGER PRIMARY KEY, body TEXT);');
     await db.run('INSERT INTO posts (id, body) VALUES (?, ?);', [1, longText]);
     await db.run('INSERT INTO posts (id, body) VALUES (?, ?);', [2, 'short']);
     await db.collection('docs').insert({ _id: 'big', items: Array.from({ length: 2000 }, (_, i) => ({ i })) });
     await db.close();
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     const row = await db.query('SELECT body FROM posts WHERE id = ?;', [1]);
     assert.strictEqual(row.rows[0].body, longText);
     assert.strictEqual((await db.query('SELECT * FROM posts;')).rowCount, 2);
@@ -536,12 +536,12 @@ describe('Large values on disk', () => {
 
   test('table schemas larger than a page survive reopen', async () => {
     const cols = Array.from({ length: 150 }, (_, i) => `column_with_a_long_name_${i} TEXT`).join(', ');
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec(`CREATE TABLE wide (id INTEGER PRIMARY KEY, ${cols});`);
     await db.run('INSERT INTO wide (id, column_with_a_long_name_149) VALUES (?, ?);', [1, 'last']);
     await db.close();
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     const schema = await db.getTableSchema('wide');
     assert.strictEqual(schema!.columns.length, 151);
     const res = await db.query('SELECT column_with_a_long_name_149 FROM wide WHERE id = ?;', [1]);

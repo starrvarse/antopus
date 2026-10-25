@@ -3,14 +3,14 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { LiteDB } from './index.js';
+import { Antopus } from './index.js';
 import { MemoryVFS } from './storage/vfs.js';
 import { BufferPoolManager } from './storage/buffer_pool.js';
 import { BTree } from './btree/btree.js';
 import { StudioServer } from './studio/server.js';
 
 /** Count how many entries queries pull out of a table's B+ Tree */
-async function instrument(db: LiteDB, table: string) {
+async function instrument(db: Antopus, table: string) {
   const schema = (await db.getTableSchema(table))!;
   const tree = schema.btree as any;
   const stats = { scans: 0, read: 0 };
@@ -28,7 +28,7 @@ async function instrument(db: LiteDB, table: string) {
 }
 
 async function seed(rows = 1000) {
-  const db = new LiteDB(':memory:');
+  const db = new Antopus(':memory:');
   await db.exec('CREATE TABLE events (id INTEGER PRIMARY KEY, user_id INTEGER, email TEXT UNIQUE, kind TEXT);');
   for (let i = 1; i <= rows; i++) {
     await db.run('INSERT INTO events (id, user_id, email, kind) VALUES (?, ?, ?, ?);', [i, i % 50, `u${i}@x.com`, i % 2 ? 'click' : 'view']);
@@ -168,7 +168,7 @@ describe('Queries that do not scan the whole table', () => {
   });
 
   test('collections stop early and count without loading documents', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     const col = db.collection('items');
     for (let i = 0; i < 300; i++) await col.insert({ _id: String(i).padStart(4, '0'), n: i, even: i % 2 === 0 });
     const { stats, reset } = await instrument(db, '_doc_items');
@@ -190,18 +190,18 @@ describe('Queries that do not scan the whole table', () => {
 
 describe('Engine internals at scale', () => {
   let dir: string;
-  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'litedb-scale-')); });
+  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antopus-scale-')); });
   afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
   test('row counts are stored and known after reopening', async () => {
     const file = path.join(dir, 'c.db');
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);');
     for (let i = 0; i < 250; i++) await db.run('INSERT INTO t (id, v) VALUES (?, ?);', [i, 'x']);
     await db.run('DELETE FROM t WHERE id = ?;', [5]);
     await db.close();
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     const schema = (await db.getTableSchema('t'))!;
     assert.strictEqual(schema.btree.knownCount, 249, 'count restored without scanning');
     await db.close();
@@ -252,12 +252,12 @@ describe('Engine internals at scale', () => {
 
 describe('Compacting a database file', () => {
   let dir: string;
-  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'litedb-compact-')); });
+  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antopus-compact-')); });
   afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
   test('shrinks the file and keeps every table, index and file', async () => {
     const file = path.join(dir, 'app.db');
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE, team INTEGER, bio TEXT);');
     await db.exec('CREATE INDEX idx_team ON users (team);');
     for (let i = 0; i < 3000; i++) {
@@ -270,11 +270,11 @@ describe('Compacting a database file', () => {
     await db.storage.bucket('files').delete('gone.bin');
     await db.close();
 
-    const { before, after } = await LiteDB.compact(file);
+    const { before, after } = await Antopus.compact(file);
     assert.ok(after < before / 2, `${before} -> ${after}`);
     assert.ok(!fs.existsSync(`${file}.compact`) && !fs.existsSync(`${file}.old`));
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     assert.strictEqual((await db.query('SELECT id FROM users;')).rowCount, 200);
     assert.strictEqual((await db.query('SELECT id FROM users WHERE email = ?;', ['u150@x.com'])).rows[0].id, 151);
     assert.strictEqual((await db.query('SELECT id FROM users WHERE team = ?;', [3])).rowCount, 20);
@@ -290,7 +290,7 @@ describe('Compacting a database file', () => {
 
 describe('Studio pages through big tables on the server', () => {
   test('first / next / prev / last pages, search and export', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT);');
     for (let i = 1; i <= 250; i++) await db.run('INSERT INTO logs (id, msg) VALUES (?, ?);', [i, i === 177 ? 'needle here' : `line ${i}`]);
     const studio = new StudioServer(db, { port: 0, host: '127.0.0.1' });

@@ -1,8 +1,8 @@
 // Helper process for multiprocess.test.ts: opens the database and runs one scenario
-import { LiteDB } from './index.js';
+import { Antopus } from './index.js';
 
 const [file, mode, arg] = process.argv.slice(2);
-const db = new LiteDB(file);
+const db = new Antopus(file);
 
 if (mode === 'create') {
   await db.exec('CREATE TABLE ent_invoices (id INTEGER PRIMARY KEY, total REAL);');

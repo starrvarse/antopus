@@ -3,14 +3,14 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { LiteDB } from './index.js';
+import { Antopus } from './index.js';
 
 describe('File-backed persistence', () => {
   let dir: string;
   let file: string;
 
   beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'litedb-test-'));
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antopus-test-'));
     file = path.join(dir, 'test.db');
   });
 
@@ -19,24 +19,24 @@ describe('File-backed persistence', () => {
   });
 
   test('writes a valid database header on page 0', async () => {
-    const db = new LiteDB(file);
+    const db = new Antopus(file);
     await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);');
     await db.close();
 
     const buf = fs.readFileSync(file);
-    assert.strictEqual(buf.subarray(0, 8).toString(), 'LITEDB01');
+    assert.strictEqual(buf.subarray(0, 8).toString(), 'ANTOPUS1');
     assert.notStrictEqual(buf.readUInt32LE(12), 0, 'catalog root pointer must be set');
   });
 
   test('tables, rows, and unique indexes survive close/reopen (with B+ Tree root splits)', async () => {
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT UNIQUE);');
     for (let i = 0; i < 300; i++) {
       await db.run('INSERT INTO users (name, email) VALUES (?, ?);', [`user${i}`, `u${i}@x.com`]);
     }
     await db.close();
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     assert.deepStrictEqual(await db.getTables(), ['users']);
     const all = await db.query('SELECT * FROM users;');
     assert.strictEqual(all.rowCount, 300);
@@ -52,13 +52,13 @@ describe('File-backed persistence', () => {
   });
 
   test('auto-increment counter is persisted across reopen', async () => {
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);');
     await db.run('INSERT INTO t (v) VALUES (?);', ['a']);
     await db.run('INSERT INTO t (v) VALUES (?);', ['b']);
     await db.close();
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     const res = await db.run('INSERT INTO t (v) VALUES (?);', ['c']);
     assert.strictEqual(res.insertId, 3);
     assert.strictEqual((await db.query('SELECT * FROM t;')).rowCount, 3);
@@ -66,12 +66,12 @@ describe('File-backed persistence', () => {
   });
 
   test('DROP TABLE is persisted', async () => {
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec('CREATE TABLE a (id INTEGER PRIMARY KEY); CREATE TABLE b (id INTEGER PRIMARY KEY);');
     await db.exec('DROP TABLE a;');
     await db.close();
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     assert.deepStrictEqual(await db.getTables(), ['b']);
     await db.close();
   });
@@ -79,7 +79,7 @@ describe('File-backed persistence', () => {
 
 describe('Unique index consistency', () => {
   const setup = async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT UNIQUE, n INTEGER);');
     return db;
   };

@@ -193,7 +193,7 @@ export class TransactionManager {
       try {
         await hook();
       } catch (err) {
-        console.error('LiteDB: could not reload state after a rollback:', err);
+        console.error('Antopus: could not reload state after a rollback:', err);
       }
     }
     if (grown.length === 0) return;

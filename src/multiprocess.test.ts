@@ -5,7 +5,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LiteDB } from './index.js';
+import { Antopus } from './index.js';
 
 const child = fileURLToPath(new URL('./multiprocess.child.ts', import.meta.url));
 
@@ -24,13 +24,13 @@ describe('Several processes on one database', () => {
   let dir: string;
   let file: string;
   beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'litedb-mp-'));
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antopus-mp-'));
     file = path.join(dir, 'app.db');
   });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   test('an open connection sees tables and rows another process created', async () => {
-    const db = new LiteDB(file);
+    const db = new Antopus(file);
     await db.exec('CREATE TABLE clients (id INTEGER PRIMARY KEY, name TEXT);');
     assert.deepStrictEqual(await db.getTables(), ['clients']);
 
@@ -45,7 +45,7 @@ describe('Several processes on one database', () => {
     await db.run('INSERT INTO ent_invoices (total) VALUES (?);', [1]);
     await db.close();
 
-    const reopened = new LiteDB(file);
+    const reopened = new Antopus(file);
     assert.strictEqual((await reopened.query('SELECT COUNT(*) AS n FROM ent_invoices;')).rows[0].n, 3);
     await reopened.close();
     assert.ok(!fs.existsSync(file + '.wal'), 'the last connection to close removes the log');
@@ -53,7 +53,7 @@ describe('Several processes on one database', () => {
   });
 
   test('two processes write the same table at the same time', async () => {
-    const db = new LiteDB(file);
+    const db = new Antopus(file);
     await db.exec('CREATE TABLE shared (id INTEGER PRIMARY KEY AUTOINCREMENT, who TEXT, n INTEGER);');
     const childDone = runChild(file, 'insert', '600');
     for (let i = 0; i < 600; i++) await db.run('INSERT INTO shared (who, n) VALUES (?, ?);', ['parent', i]);
@@ -65,13 +65,13 @@ describe('Several processes on one database', () => {
     assert.strictEqual(new Set(ids).size, 1200, 'no id was handed out twice');
     await db.close();
 
-    const reopened = new LiteDB(file);
+    const reopened = new Antopus(file);
     assert.strictEqual((await reopened.query('SELECT COUNT(*) AS n FROM shared;')).rows[0].n, 1200);
     await reopened.close();
   });
 
   test('reads stay correct while another process checkpoints the log', async () => {
-    const db = new LiteDB(file);
+    const db = new Antopus(file);
     await db.exec('CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT);');
     const childDone = runChild(file, 'big', '30');
     let done = false;
@@ -92,12 +92,12 @@ describe('Several processes on one database', () => {
   });
 
   test('a lock left by a crashed process does not block writers', async () => {
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY);');
     await db.close();
     // A pid that is not running
     fs.writeFileSync(file + '.lock', '999999:dead');
-    db = new LiteDB(file);
+    db = new Antopus(file);
     await db.run('INSERT INTO t (id) VALUES (1);');
     assert.strictEqual((await db.query('SELECT COUNT(*) AS n FROM t;')).rows[0].n, 1);
     await db.close();

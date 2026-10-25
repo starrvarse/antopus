@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/logo.svg" alt="LiteDB: the embedded database for TypeScript" width="720">
+<img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/logo.svg" alt="Antopus: the embedded database for TypeScript" width="720">
 
 <p>
   <b>SQL, a typed ORM, documents, search, vectors, files and row-level security.</b><br>
@@ -8,13 +8,13 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/@bigsur/litedb"><img src="https://img.shields.io/npm/v/@bigsur/litedb?style=flat-square&color=F59E0B&label=npm" alt="npm version"></a>
-  <a href="https://www.npmjs.com/package/@bigsur/litedb"><img src="https://img.shields.io/npm/dm/@bigsur/litedb?style=flat-square&color=0F172A" alt="npm downloads"></a>
+  <a href="https://www.npmjs.com/package/@bigsur/antopus"><img src="https://img.shields.io/npm/v/@bigsur/antopus?style=flat-square&color=F59E0B&label=npm" alt="npm version"></a>
+  <a href="https://www.npmjs.com/package/@bigsur/antopus"><img src="https://img.shields.io/npm/dm/@bigsur/antopus?style=flat-square&color=0F172A" alt="npm downloads"></a>
   <img src="https://img.shields.io/badge/dependencies-0-16A34A?style=flat-square" alt="zero dependencies">
   <img src="https://img.shields.io/badge/types-included-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript types included">
-  <img src="https://img.shields.io/node/v/@bigsur/litedb?style=flat-square&color=339933&logo=node.js&logoColor=white" alt="node version">
-  <img src="https://img.shields.io/npm/l/@bigsur/litedb?style=flat-square&color=64748B" alt="MIT license">
-  <a href="https://badge.socket.dev/npm/package/@bigsur/litedb/0.2.3"><img src="https://badge.socket.dev/npm/package/@bigsur/litedb/0.2.3" alt="Socket badge"></a>
+  <img src="https://img.shields.io/node/v/@bigsur/antopus?style=flat-square&color=339933&logo=node.js&logoColor=white" alt="node version">
+  <img src="https://img.shields.io/badge/license-BigSur%20Corp.-64748B?style=flat-square" alt="Antopus Software License">
+  <a href="https://badge.socket.dev/npm/package/@bigsur/antopus/0.2.4"><img src="https://badge.socket.dev/npm/package/@bigsur/antopus/0.2.4" alt="Socket badge"></a>
 </p>
 
 <p>
@@ -34,7 +34,7 @@
 
 ---
 
-LiteDB is an in-process, ACID database engine in the spirit of SQLite, written from scratch in TypeScript: 4KB slotted pages, an LRU buffer pool, on-disk B+ trees, and transactions over a checksummed write-ahead log. On top of that engine sit a SQL layer, a Prisma-style ORM, a MongoDB-style document API, Elasticsearch-style search, blob storage and row-level security, all stored in **one file**.
+Antopus is an in-process, ACID database engine in the spirit of SQLite, written from scratch in TypeScript: 4KB slotted pages, an LRU buffer pool, on-disk B+ trees, and transactions over a checksummed write-ahead log. On top of that engine sit a SQL layer, a Prisma-style ORM, a MongoDB-style document API, Elasticsearch-style search, blob storage and row-level security, all stored in **one file**.
 
 No `node-gyp`. No native binaries. No server to run. `npm install` and go.
 
@@ -43,68 +43,68 @@ No `node-gyp`. No native binaries. No server to run. `npm install` and go.
 <table>
   <tr>
     <td width="33%" valign="top">
-      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/sql.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icons/sql.svg" width="34" height="34" alt=""><br>
       <b>SQL engine</b><br>
       <sub>Tables, indexes, constraints, aggregates, <code>GROUP BY</code>, functions, JSON paths, parameter binding.</sub>
     </td>
     <td width="33%" valign="top">
-      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/orm.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icons/orm.svg" width="34" height="34" alt=""><br>
       <b>Typed ORM, no codegen</b><br>
       <sub>A Prisma-style client from a plain TypeScript schema. The database follows the schema automatically.</sub>
     </td>
     <td width="33%" valign="top">
-      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/transactions.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icons/transactions.svg" width="34" height="34" alt=""><br>
       <b>Real transactions</b><br>
       <sub>All-or-nothing writes through a write-ahead log, crash recovery, <code>BEGIN / COMMIT / ROLLBACK</code>.</sub>
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/documents.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icons/documents.svg" width="34" height="34" alt=""><br>
       <b>Document store</b><br>
       <sub>Schemaless JSON collections with MongoDB-style operators on the same ACID engine.</sub>
     </td>
     <td valign="top">
-      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/search.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icons/search.svg" width="34" height="34" alt=""><br>
       <b>Full-text search</b><br>
       <sub>Elasticsearch query DSL, BM25, analyzers, highlighting, aggregations, autocomplete.</sub>
     </td>
     <td valign="top">
-      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/vector.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icons/vector.svg" width="34" height="34" alt=""><br>
       <b>Vectors &amp; geo</b><br>
       <sub>Exact kNN, hybrid ranking (RRF), geo distance and bounding boxes, custom scoring.</sub>
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/storage.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icons/storage.svg" width="34" height="34" alt=""><br>
       <b>Object storage</b><br>
       <sub>Buckets of files of any size, streaming, byte ranges, MD5 checks, and a mountable HTTP API.</sub>
     </td>
     <td valign="top">
-      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/security.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icons/security.svg" width="34" height="34" alt=""><br>
       <b>Row-level security</b><br>
       <sub>Multi-tenant policies enforced by the query engine, for tables and files alike.</sub>
     </td>
     <td valign="top">
-      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/studio.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icons/studio.svg" width="34" height="34" alt=""><br>
       <b>Studio</b><br>
       <sub>A built-in web console: browse and edit rows, run SQL, try search queries, manage files.</sub>
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/processes.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icons/processes.svg" width="34" height="34" alt=""><br>
       <b>Multi-process safe</b><br>
       <sub>Several processes can share one file. Writers take turns, and readers see each other's commits.</sub>
     </td>
     <td valign="top">
-      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/zero.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icons/zero.svg" width="34" height="34" alt=""><br>
       <b>Zero dependencies</b><br>
       <sub>Pure TypeScript on Node built-ins. Nothing to compile, nothing to download at install time.</sub>
     </td>
     <td valign="top">
-      <img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icons/speed.svg" width="34" height="34" alt=""><br>
+      <img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icons/speed.svg" width="34" height="34" alt=""><br>
       <b>Fast</b><br>
       <sub>~120k point lookups/sec on a file-backed database, with every write durable. <a href="#benchmarks">Numbers →</a></sub>
     </td>
@@ -114,7 +114,7 @@ No `node-gyp`. No native binaries. No server to run. `npm install` and go.
 ## Install
 
 ```bash
-npm install @bigsur/litedb      # or: pnpm add @bigsur/litedb · bun add @bigsur/litedb
+npm install @bigsur/antopus      # or: pnpm add @bigsur/antopus · bun add @bigsur/antopus
 ```
 
 Requires Node.js **20.15+**. Ships ESM and CommonJS builds with type definitions.
@@ -122,9 +122,9 @@ Requires Node.js **20.15+**. Ships ESM and CommonJS builds with type definitions
 ## Quickstart
 
 ```typescript
-import { LiteDB } from '@bigsur/litedb';
+import { Antopus } from '@bigsur/antopus';
 
-const db = new LiteDB('./app.db'); // or ':memory:'
+const db = new Antopus('./app.db'); // or ':memory:'
 
 await db.exec(`
   CREATE TABLE IF NOT EXISTS clients (
@@ -149,7 +149,7 @@ const { rows } = await db.query(
 await db.close();
 ```
 
-Want to look inside? Run `npx litedb ./app.db` to open it in [Studio](#studio).
+Want to look inside? Run `npx antopus ./app.db` to open it in [Studio](#studio).
 
 ---
 
@@ -158,9 +158,9 @@ Want to look inside? Run `npx litedb ./app.db` to open it in [Studio](#studio).
 The schema is plain TypeScript, so every query and result is fully typed. When the app starts, the database is brought in line with the schema: tables, new columns (existing rows get the defaults), indexes, many-to-many link tables, storage buckets for file fields and search indexes. **Nothing is ever dropped**, so removing a field keeps its data.
 
 ```typescript
-import { LiteDB, t } from '@bigsur/litedb';
+import { Antopus, t } from '@bigsur/antopus';
 
-const db = new LiteDB('./app.db');
+const db = new Antopus('./app.db');
 const orm = db.orm({
   User: {
     id: t.id(),                                   // or t.uuid()
@@ -292,23 +292,23 @@ Long scans regularly yield to the event loop, so the rest of your app stays resp
 
 <br>
 
-With no path, `new LiteDB()` (and `npx litedb`) stores data in `default.db` inside a per-user folder, created on first use:
+With no path, `new Antopus()` (and `npx antopus`) stores data in `default.db` inside a per-user folder, created on first use:
 
 | Platform | Folder |
 | :--- | :--- |
-| Windows | `%LOCALAPPDATA%\litedb` |
-| macOS | `~/Library/Application Support/litedb` |
-| Linux, Android (Termux) | `$XDG_DATA_HOME/litedb`, default `~/.local/share/litedb` |
+| Windows | `%LOCALAPPDATA%\antopus` |
+| macOS | `~/Library/Application Support/antopus` |
+| Linux, Android (Termux) | `$XDG_DATA_HOME/antopus`, default `~/.local/share/antopus` |
 
-Set `LITEDB_HOME` to use another folder. Explicit paths and `':memory:'` are never affected. `defaultDataDir()` and `defaultDatabasePath()` are exported if your app needs the same location.
+Set `ANTOPUS_HOME` to use another folder. Explicit paths and `':memory:'` are never affected. `defaultDataDir()` and `defaultDatabasePath()` are exported if your app needs the same location.
 
 Deleted data is reused for new writes, but the file never shrinks by itself. Close the database and compact it:
 
 ```bash
-npx litedb compact ./mydata.db
+npx antopus compact ./mydata.db
 ```
 ```typescript
-await LiteDB.compact('./mydata.db'); // → { before, after } in bytes
+await Antopus.compact('./mydata.db'); // → { before, after } in bytes
 ```
 
 </details>
@@ -345,7 +345,7 @@ A web server, a worker and Studio can all open the same database at once:
 - **Reads are consistent.** A query that overlaps another process's commit or checkpoint is re-run, so it never sees half a transaction.
 
 ```typescript
-const db = new LiteDB({ path: './app.db', synchronous: 'normal', busyTimeout: 10_000 });
+const db = new Antopus({ path: './app.db', synchronous: 'normal', busyTimeout: 10_000 });
 await db.refresh(); // happens automatically before every statement; call it to update early
 ```
 
@@ -522,7 +522,7 @@ const mine = db.as({ userId: 'u42' }).storage.bucket('avatars');
 
 ```typescript
 import http from 'node:http';
-import { createStorageHandler } from '@bigsur/litedb';
+import { createStorageHandler } from '@bigsur/antopus';
 
 const storage = createStorageHandler(db.storage, {
   basePath: '/files',
@@ -553,15 +553,15 @@ Files are served with `Content-Security-Policy: sandbox`, so uploaded HTML or SV
 A built-in web console to browse tables, edit cells inline, run SQL, try search queries with highlighted results and facets, and manage storage buckets with drag-and-drop uploads.
 
 ```bash
-npx litedb                              # the default database
-npx litedb ./app.db                     # any file
-npx litedb studio ./app.db --port 8080
+npx antopus                              # the default database
+npx antopus ./app.db                     # any file
+npx antopus studio ./app.db --port 8080
 ```
 
 Or start it with your app:
 
 ```typescript
-const db = new LiteDB({ path: './app.db', studio: true });   // http://localhost:5555, or studio: { port: 8080 }
+const db = new Antopus({ path: './app.db', studio: true });   // http://localhost:5555, or studio: { port: 8080 }
 ```
 
 Studio can stay open while your app runs. Tables and rows your app writes show up without a restart.
@@ -619,8 +619,8 @@ src/
 ├── blob/          object storage and its HTTP handler
 ├── rls/           row-level security policies
 ├── studio/        embedded HTTP server and web UI
-├── cli.ts         `npx litedb`
-└── index.ts       LiteDB facade and public exports
+├── cli.ts         `npx antopus`
+└── index.ts       Antopus facade and public exports
 ```
 
 <details>
@@ -630,7 +630,7 @@ src/
 
 | Layer | Details |
 | :--- | :--- |
-| Page 0 | magic `LITEDB01`, version, catalog B+ tree root, free-list head |
+| Page 0 | magic `ANTOPUS1`, version, catalog B+ tree root, free-list head |
 | Pages | 4KB, 16-byte header (type, item count, free pointer, next/prev page), slotted records |
 | Rows | compact binary records; values larger than a page spill into overflow chains |
 | WAL | 16-byte header (magic, checkpoint generation, commit counter) followed by CRC32-checked page records; a transaction counts once its COMMIT record is intact |
@@ -651,11 +651,11 @@ npm run bench     # benchmarks
 
 ## License
 
-[MIT](https://opensource.org/licenses/MIT)
+Antopus is free to use under the **[Antopus Software License](LICENSE)** — a proprietary, source-available license from BigSur Corp. You may install it, run it and embed it in your own applications at no cost. The source is published so you can read and evaluate it, but Antopus is **not open source**. For uses beyond the license, contact connect@bigsur.in
 
 <div align="center">
 <br>
-<img src="https://raw.githubusercontent.com/starrvarse/litedb/main/assets/icon.svg" width="40" alt="LiteDB">
+<img src="https://raw.githubusercontent.com/starrvarse/antopus/main/assets/icon.svg" width="40" alt="Antopus">
 <br>
 <sub>Built from scratch in TypeScript. Zero dependencies.</sub>
 </div>

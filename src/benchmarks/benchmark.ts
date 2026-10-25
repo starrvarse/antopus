@@ -1,13 +1,13 @@
-import { LiteDB } from '../index.js';
+import { Antopus } from '../index.js';
 
 async function runBenchmark() {
   console.log(`
 ============================================================
-⚡ LiteDB High-Performance Benchmark Suite
+⚡ Antopus High-Performance Benchmark Suite
 ============================================================
 `);
 
-  const db = new LiteDB(':memory:');
+  const db = new Antopus(':memory:');
 
   await db.exec(`
     CREATE TABLE users (

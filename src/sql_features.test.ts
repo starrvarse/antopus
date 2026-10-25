@@ -1,9 +1,9 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert';
-import { LiteDB } from './index.js';
+import { Antopus } from './index.js';
 
-async function clients(): Promise<LiteDB> {
-  const db = new LiteDB(':memory:');
+async function clients(): Promise<Antopus> {
+  const db = new Antopus(':memory:');
   await db.exec('CREATE TABLE clients (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, name TEXT NOT NULL, email TEXT);');
   await db.run('INSERT INTO clients (user_id, name, email) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?);', [
     1, 'Acme Corp', 'ops@acme.io',
@@ -69,7 +69,7 @@ describe('Generated keys on INSERT', () => {
   });
 
   test('INTEGER PRIMARY KEY without AUTOINCREMENT is generated too', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);');
     await db.run("INSERT INTO notes (id, body) VALUES (10, 'explicit');");
     const a = await db.run("INSERT INTO notes (body) VALUES ('a');");
@@ -86,7 +86,7 @@ describe('Generated keys on INSERT', () => {
   });
 
   test('a TEXT primary key must be given', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);');
     await assert.rejects(db.run("INSERT INTO kv (v) VALUES ('x');"), /NOT NULL constraint failed for kv.k/);
   });
@@ -116,7 +116,7 @@ describe('UPDATE of the primary key', () => {
 
 describe('ORDER BY an indexed column', () => {
   test('walks the index in order instead of sorting the table', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE events (id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, kind TEXT);');
     await db.exec('CREATE INDEX idx_created ON events (created_at);');
     const values: number[] = [];
@@ -139,7 +139,7 @@ describe('ORDER BY an indexed column', () => {
   });
 
   test('rows without a value still sort (NULLs first ascending)', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);');
     await db.exec('CREATE INDEX idx_v ON t (v);');
     await db.run('INSERT INTO t (v) VALUES (3), (NULL), (1);');

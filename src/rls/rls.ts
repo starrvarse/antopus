@@ -5,7 +5,7 @@ export type SecurityAction = 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE';
  * deletes): sees and changes every row, like constraints in other databases. Never exposed to
  * user code paths that take a caller's context.
  */
-export const SYSTEM_CONTEXT: unique symbol = Symbol('litedb.system');
+export const SYSTEM_CONTEXT: unique symbol = Symbol('antopus.system');
 
 export type PolicyPredicate<C = any, R = any> = (context: C, row: R) => boolean;
 

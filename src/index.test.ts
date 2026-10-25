@@ -1,10 +1,10 @@
 import { test, describe } from 'node:test';
 import * as assert from 'node:assert';
-import { LiteDB } from './index.js';
+import { Antopus } from './index.js';
 
-describe('LiteDB End-to-End Suite', () => {
+describe('Antopus End-to-End Suite', () => {
   test('Relational SQL: tables, inserts, point lookups, updates and json_extract', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
 
     await db.exec(`
       CREATE TABLE users (
@@ -56,7 +56,7 @@ describe('LiteDB End-to-End Suite', () => {
   });
 
   test('Row-Level Security (RLS): isolates tenant rows automatically', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
 
     await db.exec(`
       CREATE TABLE projects (
@@ -99,7 +99,7 @@ describe('LiteDB End-to-End Suite', () => {
   });
 
   test('Document / Object-Store API: CRUD with JSON nesting & queries', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     const orders = db.collection('orders');
 
     // Insert documents

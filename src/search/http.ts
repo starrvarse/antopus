@@ -28,7 +28,7 @@ const FILTERS: Record<string, FilterName> = {
 };
 
 /**
- * Elasticsearch-compatible REST endpoints for LiteDB search indexes, usable with node:http,
+ * Elasticsearch-compatible REST endpoints for Antopus search indexes, usable with node:http,
  * Express or Connect. Simple Elasticsearch clients and tools can talk to it.
  *
  *   GET    /                                   cluster info
@@ -76,7 +76,7 @@ export function createSearchHandler(search: SearchEngine, options: SearchHandler
       // Cluster-level
       if (parts.length === 0) {
         if (method === 'HEAD') return send(res, 200);
-        return send(res, 200, { name: 'litedb', cluster_name: 'litedb', version: { number: '8.0.0-litedb', distribution: 'litedb' }, tagline: 'You Know, for Search' });
+        return send(res, 200, { name: 'antopus', cluster_name: 'antopus', version: { number: '8.0.0-antopus', distribution: 'antopus' }, tagline: 'You Know, for Search' });
       }
       if (parts[0] === '_cat' && parts[1] === 'indices') {
         const list = await search.listIndexes();

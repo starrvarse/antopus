@@ -1,21 +1,57 @@
-MIT License
+Antopus Software License
 
-Copyright (c) 2026 BigSur Corp. (Arif Hussain)
+Copyright (c) 2026 BigSur Corp. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Antopus, including its database engine, command-line tool, Studio, type
+definitions and documentation (the "Software"), is proprietary software owned
+by BigSur Corp. Its source code is published for transparency and for use
+under this license. Publication of the source does not make the Software open
+source and grants no rights beyond those set out below.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Use. You may download and install the official releases of the Software
+   published by BigSur Corp. (for example from the npm registry), run them,
+   and embed the Software in your own applications and distribute it as part
+   of those applications, free of charge, subject to these terms.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+2. Restrictions. Except as expressly allowed above or by a separate written
+   agreement with BigSur Corp., you may not:
+   a. modify, translate or create derivative works of the Software;
+   b. distribute, sell, rent, lease, sublicense or otherwise transfer the
+      Software on its own or as part of a competing library or product, or
+      offer the Software to third parties as a hosted service;
+   c. remove or alter any copyright, trademark or other notice in the
+      Software.
+
+3. Source code. The source code is made available (for example on GitHub and
+   in published packages) so you can read, evaluate and use the Software under
+   this license. It is not contributed to the public domain or placed under an
+   open-source license. For a separate written agreement covering uses not
+   permitted here, contact connect@bigsur.in
+
+4. No third-party components. The Software has no third-party runtime
+   dependencies. Any build or development tools distributed separately remain
+   under their own licenses.
+
+5. Trademarks. "Antopus" and the Antopus logos are trademarks of BigSur Corp.
+   This license grants no right to use them.
+
+6. Earlier releases. Copies of the Software released under the MIT license
+   before this license took effect — including releases made under the name
+   "LiteDB" or the package name "@bigsur/litedb" — remain under the MIT
+   license. This license applies to every later release, including all
+   releases under the name "Antopus" / "@bigsur/antopus".
+
+7. No warranty. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+   KIND, EXPRESS OR IMPLIED, INCLUDING THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+
+8. Limitation of liability. TO THE EXTENT PERMITTED BY LAW, IN NO EVENT SHALL
+   BIGSUR CORP. BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+   IN CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH
+   THE SOFTWARE OR ITS USE.
+
+9. Termination. This license ends automatically if you breach it. On
+   termination you must stop using the Software and delete your copies, except
+   for copies already embedded in applications you distributed under section 1.
+
+Questions about this license: connect@bigsur.in

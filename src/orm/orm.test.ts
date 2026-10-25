@@ -3,7 +3,7 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { LiteDB, t, OrmError } from '../index.js';
+import { Antopus, t, OrmError } from '../index.js';
 
 const schema = {
   User: {
@@ -46,7 +46,7 @@ const schema = {
 };
 
 async function setup() {
-  const db = new LiteDB(':memory:');
+  const db = new Antopus(':memory:');
   const orm = db.orm(schema);
   const ada = await orm.user.create({
     data: {
@@ -288,7 +288,7 @@ describe('ORM: everything is one system', () => {
   });
 
   test('file fields store content in blob storage', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     const orm = db.orm({ Doc: { id: t.id(), title: t.string(), file: t.file('docs').optional() } });
     const doc = await orm.doc.create({ data: { title: 'Readme', file: { data: 'hello world', contentType: 'text/plain' } } });
     assert.deepStrictEqual({ ...doc.file!, etag: undefined }, { bucket: 'docs', key: 'Doc/1/file', size: 11, contentType: 'text/plain', etag: undefined });
@@ -303,14 +303,14 @@ describe('ORM: everything is one system', () => {
 
 describe('ORM: automatic schema changes', () => {
   test('new fields and indexes are added on start; existing data is kept and filled with defaults', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'litedb-orm-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antopus-orm-'));
     const file = path.join(dir, 'app.db');
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     const v1 = db.orm({ Item: { id: t.id(), name: t.string() } });
     await v1.item.createMany({ data: [{ name: 'a' }, { name: 'b' }] });
     await db.close();
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     const v2 = db.orm({
       Item: { id: t.id(), name: t.string().unique(), stock: t.int().default(10), note: t.string().optional(), kind: t.belongsTo('Kind').optional() },
       Kind: { id: t.id(), label: t.string(), items: t.hasMany('Item') },
@@ -323,7 +323,7 @@ describe('ORM: automatic schema changes', () => {
     await db.close();
 
     // A unique field whose data has duplicates cannot be added: the schema change fails, data is untouched
-    db = new LiteDB(file);
+    db = new Antopus(file);
     await db.run('INSERT INTO Item (name, stock) VALUES (?, ?);', ['dupe', 1]);
     await db.run('INSERT INTO Item (name, stock) VALUES (?, ?);', ['other', 1]);
     const v3 = db.orm({ Item: { id: t.id(), name: t.string(), stock: t.int().unique() } });
@@ -334,7 +334,7 @@ describe('ORM: automatic schema changes', () => {
   });
 
   test('schema mistakes are reported clearly', () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     assert.throws(() => db.orm({ A: { name: t.string() } }), /needs a primary key/);
     assert.throws(() => db.orm({ A: { id: t.id(), bs: t.hasMany('B') }, B: { id: t.id() } }), /needs a matching belongsTo on B/);
     assert.throws(() => db.orm({ A: { id: t.id(), b: t.belongsTo('Nope') } } as any), /unknown model "Nope"/);

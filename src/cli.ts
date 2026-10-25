@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { LiteDB, defaultDatabasePath } from './index.js';
+import { Antopus, defaultDatabasePath } from './index.js';
 import * as path from 'node:path';
 
 async function main() {
@@ -10,21 +10,21 @@ async function main() {
     const file = path.resolve(args[1] ?? defaultDatabasePath());
     console.log(`Compacting ${file} (make sure nothing else has it open)...`);
     const mb = (n: number) => (n / 1024 / 1024).toFixed(1) + ' MB';
-    const { before, after } = await LiteDB.compact(file);
+    const { before, after } = await Antopus.compact(file);
     console.log(`Done: ${mb(before)} -> ${mb(after)}`);
     return;
   }
 
   if (args.includes('--help') || args.includes('-h')) {
     console.log(`
-⚡ LiteDB Studio CLI
+⚡ Antopus Studio CLI
 Usage:
-  npx litedb [dbPath] [options]
-  npx litedb studio [dbPath] [options]
-  npx litedb compact [dbPath]        shrink the file to the size of its data (close it first)
+  npx antopus [dbPath] [options]
+  npx antopus studio [dbPath] [options]
+  npx antopus compact [dbPath]        shrink the file to the size of its data (close it first)
 
   dbPath defaults to ${defaultDatabasePath()}
-  (set LITEDB_HOME to change the folder)
+  (set ANTOPUS_HOME to change the folder)
 
 Options:
   --port, -p <number>   Port to run Studio on (default: 5555)
@@ -32,9 +32,9 @@ Options:
   --help, -h            Show this help message
 
 Examples:
-  npx litedb
-  npx litedb ./mydata.db
-  npx litedb studio ./mydata.db --port 8080
+  npx antopus
+  npx antopus ./mydata.db
+  npx antopus studio ./mydata.db --port 8080
 `);
     process.exit(0);
   }
@@ -61,27 +61,27 @@ Examples:
 
   console.log(`
 ┌────────────────────────────────────────────────────────┐
-│  ⚡ LiteDB Studio                                       │
+│  ⚡ Antopus Studio                                       │
 │  📁 Database File: ${resolvedPath.padEnd(35)} │
 │  🌐 Local URL:     http://${host}:${port}`.padEnd(57) + `│
 │  🛡️  Zero-Dependency Pure TypeScript Engine             │
 └────────────────────────────────────────────────────────┘
 `);
 
-  const db = new LiteDB({
+  const db = new Antopus({
     path: resolvedPath,
     studio: { port, host }
   });
 
   // Keep process alive until Ctrl+C
   process.on('SIGINT', async () => {
-    console.log('\nClosing LiteDB Studio...');
+    console.log('\nClosing Antopus Studio...');
     await db.close();
     process.exit(0);
   });
 }
 
 main().catch(err => {
-  console.error('Failed to start LiteDB Studio:', err);
+  console.error('Failed to start Antopus Studio:', err);
   process.exit(1);
 });

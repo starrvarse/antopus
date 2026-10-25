@@ -20,7 +20,7 @@ const yieldToEventLoop = () => new Promise<void>(resolve => setImmediate(resolve
  * The pool Map doubles as the LRU list: Maps iterate in insertion order, so re-inserting a page
  * on every access keeps the least recently used page first. Every operation is O(1).
  *
- * With a page log attached (every LiteDB database has one), changed pages never go to the
+ * With a page log attached (every Antopus database has one), changed pages never go to the
  * database file directly: commitPages() writes them to the log, rollbackPages() restores them,
  * and checkpoint() copies committed pages into the file. Without a log, dirty pages are written
  * to the file on eviction and flushAll() (used by low-level tests).

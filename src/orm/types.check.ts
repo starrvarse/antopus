@@ -1,10 +1,10 @@
-import { LiteDB, t } from '../index.js';
+import { Antopus, t } from '../index.js';
 
 type IsAny<T> = 0 extends 1 & T ? true : false;
 type Expect<T extends true> = T;
 type Equal<A, B> = (<X>() => X extends A ? 1 : 2) extends <X>() => X extends B ? 1 : 2 ? true : false;
 
-const orm = new LiteDB(':memory:').orm({
+const orm = new Antopus(':memory:').orm({
   User: { id: t.id(), email: t.string().unique(), name: t.string().optional(), posts: t.hasMany('Post'), team: t.belongsTo('Team').optional() },
   Post: { id: t.id(), title: t.string(), author: t.belongsTo('User') },
   Team: { id: t.uuid(), name: t.string(), members: t.hasMany('User') },

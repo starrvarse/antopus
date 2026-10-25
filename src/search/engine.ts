@@ -2384,7 +2384,7 @@ export class SearchEngine {
             const source = this.catalog.getTable(this.sourceTableName(core.def));
             const rows = source ? await source.btree.count() : 0;
             if (rows !== core.stats.docCount) {
-              console.warn(`LiteDB search: index "${core.def.name}" was out of date (${core.stats.docCount} documents, ${rows} rows) and is being rebuilt.`);
+              console.warn(`Antopus search: index "${core.def.name}" was out of date (${core.stats.docCount} documents, ${rows} rows) and is being rebuilt.`);
               await core.reindex();
             }
           }

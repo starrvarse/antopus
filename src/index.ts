@@ -17,7 +17,7 @@ import { BlobStorage, StorageEngine } from './blob/storage.js';
 import { defaultDatabasePath } from './paths.js';
 import { SearchEngine } from './search/engine.js';
 
-export interface LiteDBOptions {
+export interface AntopusOptions {
   /** File path or ':memory:'. Defaults to default.db in the per-user data folder (see defaultDataDir). */
   path?: string;
   studio?: boolean | StudioOptions; // Auto-spawn Studio Console UI
@@ -37,9 +37,9 @@ export interface LiteDBOptions {
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 /**
- * LiteDB: Fast, Zero-Dependency, Embedded Relational & Document Database in Pure TypeScript.
+ * Antopus: Fast, Zero-Dependency, Embedded Relational & Document Database in Pure TypeScript.
  */
-export class LiteDB {
+export class Antopus {
   private vfs: VFS;
   private bpm: BufferPoolManager;
   private catalog: Catalog;
@@ -61,8 +61,8 @@ export class LiteDB {
   /** Full-text search indexes (Elasticsearch-style queries, BM25 ranking, highlighting, aggregations) */
   public readonly search: SearchEngine;
 
-  constructor(options?: string | LiteDBOptions) {
-    const opts: LiteDBOptions = typeof options === 'string' ? { path: options } : options ?? {};
+  constructor(options?: string | AntopusOptions) {
+    const opts: AntopusOptions = typeof options === 'string' ? { path: options } : options ?? {};
     this.path = opts.path ?? defaultDatabasePath();
 
     if (this.path === ':memory:') {
@@ -127,7 +127,7 @@ export class LiteDB {
       this.studioServer = new StudioServer(this, studioOpts);
       this.initPromise.then(() => {
         this.studioServer?.start().then(url => {
-          console.log(`\n⚡ LiteDB Studio is running at: ${url}`);
+          console.log(`\n⚡ Antopus Studio is running at: ${url}`);
           console.log(`📁 Database: ${this.path} (Zero dependencies, RLS enabled)\n`);
         });
       });
@@ -141,7 +141,7 @@ export class LiteDB {
   }
 
   /**
-   * Pick up tables and rows that other processes (or other LiteDB instances) committed to this
+   * Pick up tables and rows that other processes (or other Antopus instances) committed to this
    * file. Happens automatically before every statement; cheap when nothing changed.
    */
   async refresh(): Promise<void> {
@@ -365,8 +365,8 @@ export class LiteDB {
     for (const leftover of [tmp, `${tmp}.wal`]) fs.rmSync(leftover, { force: true });
     const before = fs.statSync(file).size;
 
-    const src = new LiteDB(file);
-    const dst = new LiteDB(tmp);
+    const src = new Antopus(file);
+    const dst = new Antopus(tmp);
     try {
       await src.initPromise;
       await dst.initPromise;
@@ -470,10 +470,10 @@ export class LiteDB {
  * Scoped Database Facade with Row-Level Security context pre-bound
  */
 export class ScopedDB {
-  private db: LiteDB;
+  private db: Antopus;
   private context: any;
 
-  constructor(db: LiteDB, context: any) {
+  constructor(db: Antopus, context: any) {
     this.db = db;
     this.context = context;
   }

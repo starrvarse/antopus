@@ -931,7 +931,7 @@ export class StorageEngine {
     }
 
     if (damaged) {
-      console.warn('LiteDB storage: the file chunk index was damaged (probably by an unclean shutdown) and is being rebuilt.');
+      console.warn('Antopus storage: the file chunk index was damaged (probably by an unclean shutdown) and is being rebuilt.');
       const keep: { key: string; value: Uint8Array }[] = [];
       for await (const entry of chunks.btree.scan()) {
         const id = String(entry.key);
@@ -953,7 +953,7 @@ export class StorageEngine {
       }
     }
     if (broken.length > 0) {
-      console.warn(`LiteDB storage: ${broken.length} file(s) have missing data and cannot be downloaded: ${broken.join(', ')}`);
+      console.warn(`Antopus storage: ${broken.length} file(s) have missing data and cannot be downloaded: ${broken.join(', ')}`);
     }
   }
 

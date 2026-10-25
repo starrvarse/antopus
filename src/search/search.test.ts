@@ -3,7 +3,7 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { LiteDB, Analyzer, porterStem, editDistance } from '../index.js';
+import { Antopus, Analyzer, porterStem, editDistance } from '../index.js';
 
 const ids = (r: { hits: { hits: { _id: string }[] } }) => r.hits.hits.map(h => h._id);
 
@@ -15,7 +15,7 @@ const PRODUCTS = [
   { id: '5', doc: { title: 'Noise Cancelling Earbuds', description: 'True wireless earbuds with noise cancelling, small charging case.', brand: 'Sonic', price: 149, tags: ['audio', 'wireless'], inStock: true, released: '2026-02-14' } },
 ];
 
-async function productIndex(db = new LiteDB(':memory:')) {
+async function productIndex(db = new Antopus(':memory:')) {
   const index = await db.search.createIndex('products', {
     mappings: {
       title: { type: 'text', analyzer: 'english', keyword: true },
@@ -246,7 +246,7 @@ describe('Results', () => {
 
 describe('Index maintenance', () => {
   test('dynamic mapping, updates and deletes keep the index exact', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     const notes = await db.search.createIndex('notes');
     await notes.put('a', { text: 'Quarterly report draft', author: { name: 'Ada' }, pages: 12, created: '2026-05-01T10:00:00Z' });
     assert.deepStrictEqual(notes.mappings, {
@@ -277,7 +277,7 @@ describe('Index maintenance', () => {
   });
 
   test('strict mappings ignore unmapped fields; bad input is rejected', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     const strict = await db.search.createIndex('strict', { mappings: { title: 'text' }, dynamic: false });
     await strict.put(1, { title: 'hello world', secret: 'not indexed' });
     assert.strictEqual((await strict.search({ query: { match: { secret: 'indexed' } } })).hits.total.value, 0);
@@ -303,7 +303,7 @@ describe('Vector search', () => {
   ];
 
   async function vectorIndex(similarity: 'cosine' | 'dot_product' | 'l2_norm' = 'cosine') {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     const index = await db.search.createIndex('things', { mappings: { vec: { type: 'vector', dims: 3, similarity }, kind: 'keyword', text: 'text' } });
     await index.bulk(ITEMS);
     return { db, index };
@@ -359,7 +359,7 @@ describe('Vector search', () => {
   });
 
   test('a larger random set: knn agrees with a brute-force exact ranking', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     const index = await db.search.createIndex('rand', { mappings: { v: { type: 'vector', dims: 32 } } });
     let seed = 7;
     const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) - 0.5;
@@ -386,7 +386,7 @@ describe('Geo search', () => {
   ];
 
   async function geoIndex() {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     const index = await db.search.createIndex('cities', { mappings: { location: 'geo_point', name: 'text', population: 'number' } });
     await index.bulk(CITIES);
     return { db, index };
@@ -470,7 +470,7 @@ describe('Custom scoring', () => {
 
 describe('Index definitions in code', () => {
   test('defineIndex is idempotent and rebuilds when the definition changes', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, author TEXT, secret TEXT);');
     await db.run('INSERT INTO books (id, title, author, secret) VALUES (1, ?, ?, ?), (2, ?, ?, ?);', ['Dune', 'Herbert', 'spice', 'Emma', 'Austen', 'tea']);
     const def = { source: { table: 'books' }, fields: ['title', 'author'] };
@@ -488,9 +488,9 @@ describe('Index definitions in code', () => {
   });
 
   test('transform shapes documents; without it the index catches up later', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'litedb-transform-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antopus-transform-'));
     const file = path.join(dir, 't.db');
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec('CREATE TABLE people (id INTEGER PRIMARY KEY, first TEXT, last TEXT, active BOOLEAN);');
     await db.run('INSERT INTO people (id, first, last, active) VALUES (1, ?, ?, ?), (2, ?, ?, ?);', ['Ada', 'Lovelace', true, 'Old', 'Account', false]);
     const transform = (row: any) => (row.active ? { name: `${row.first} ${row.last}` } : null);
@@ -500,7 +500,7 @@ describe('Index definitions in code', () => {
     await db.close();
 
     // The app did not define the transform yet: writes still work, the index is marked stale
-    db = new LiteDB(file);
+    db = new Antopus(file);
     await db.run('INSERT INTO people (id, first, last, active) VALUES (3, ?, ?, ?);', ['Grace', 'Hopper', true]);
     assert.ok((await db.search.listIndexes())[0].stale);
     index = await db.search.defineIndex('people', { source: { table: 'people' }, transform });
@@ -511,7 +511,7 @@ describe('Index definitions in code', () => {
   });
 
   test('concurrent put() calls are written together; a bad one does not fail the rest', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     const index = await db.search.createIndex('batch', { mappings: { v: { type: 'vector', dims: 2 } } });
     const results = await Promise.allSettled([
       ...Array.from({ length: 50 }, (_, i) => index.put(i, { title: `doc ${i}`, v: [1, i] })),
@@ -527,33 +527,33 @@ describe('Index definitions in code', () => {
 
 describe('Search indexes on disk and in sync with data', () => {
   let dir: string;
-  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'litedb-search-')); });
+  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antopus-search-')); });
   afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
   test('indexes survive close/reopen and compaction', async () => {
     const file = path.join(dir, 's.db');
-    let { db } = await productIndex(new LiteDB(file));
+    let { db } = await productIndex(new Antopus(file));
     await db.close();
 
     // The handle works straight away, before the database has finished opening
-    db = new LiteDB(file);
+    db = new Antopus(file);
     const index = db.search.index('products');
     assert.strictEqual(await index.count(), 5);
     assert.strictEqual(index.docCount, 5);
     assert.deepStrictEqual(ids(await index.search({ query: { match: { title: 'keyboard' } } })), ['4']);
     await db.close();
 
-    await LiteDB.compact(file);
-    db = new LiteDB(file);
+    await Antopus.compact(file);
+    db = new Antopus(file);
     assert.deepStrictEqual(ids(await db.search.index('products').search('"bluetooth speaker"')), ['3']);
     await db.close();
   });
 
   test('an index on a SQL table follows inserts, updates and deletes, also after reopening', async () => {
     const file = path.join(dir, 't.db');
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec('CREATE TABLE articles (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, views INTEGER);');
-    await db.run('INSERT INTO articles (title, body, views) VALUES (?, ?, ?);', ['Getting started with LiteDB', 'An embedded database in TypeScript.', 10]);
+    await db.run('INSERT INTO articles (title, body, views) VALUES (?, ?, ?);', ['Getting started with Antopus', 'An embedded database in TypeScript.', 10]);
     const index = await db.search.createIndex('articles', { source: { table: 'articles' }, mappings: { title: { type: 'text', analyzer: 'english' }, body: 'text', views: 'number' } });
     assert.strictEqual(index.docCount, 1, 'existing rows are indexed');
 
@@ -566,7 +566,7 @@ describe('Search indexes on disk and in sync with data', () => {
     await db.close();
 
     // After reopening, writes are picked up right away (the index listens before any statement runs)
-    db = new LiteDB(file);
+    db = new Antopus(file);
     await db.run('DELETE FROM articles WHERE id = ?;', [1]);
     await db.run('INSERT INTO articles (title, body, views) VALUES (?, ?, ?);', ['Searching tips', 'Use phrases.', 1]);
     const reopened = db.search.index('articles');
@@ -579,7 +579,7 @@ describe('Search indexes on disk and in sync with data', () => {
   });
 
   test('an index on a collection follows its documents', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     const recipes = db.collection('recipes');
     await recipes.insert({ _id: 'soup', name: 'Tomato soup', ingredients: ['tomato', 'basil'] });
     const index = await db.search.createIndex('recipes', { source: { collection: 'recipes' } });

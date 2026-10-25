@@ -3,9 +3,9 @@ import * as assert from 'node:assert';
 import * as crypto from 'node:crypto';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { LiteDB, createStorageHandler, StorageHandlerOptions } from '../index.js';
+import { Antopus, createStorageHandler, StorageHandlerOptions } from '../index.js';
 
-async function serve(db: LiteDB, options: StorageHandlerOptions) {
+async function serve(db: Antopus, options: StorageHandlerOptions) {
   const handler = createStorageHandler(db.storage, options);
   const server = http.createServer((req, res) => void handler(req, res));
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -17,13 +17,13 @@ const fileUrl = (base: string, bucket: string, key: string) =>
   `${base}/storage/buckets/${bucket}/files/${key.split('/').map(encodeURIComponent).join('/')}`;
 
 describe('Blob storage over HTTP', () => {
-  let db: LiteDB;
+  let db: Antopus;
   let base: string;
   let close: () => Promise<void>;
   const data = crypto.randomBytes(700_000);
 
   before(async () => {
-    db = new LiteDB(':memory:');
+    db = new Antopus(':memory:');
     ({ base, close } = await serve(db, { basePath: '/storage', allowBucketManagement: true, maxUploadBytes: 2_000_000 }));
     const res = await fetch(`${base}/storage/buckets`, { method: 'POST', body: JSON.stringify({ name: 'media' }) });
     assert.strictEqual(res.status, 201);
@@ -178,7 +178,7 @@ describe('Blob storage over HTTP', () => {
 
 describe('Blob storage over HTTP with access rules', () => {
   test('applies storage policies using the request context', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.storage.createBucket('private');
     db.storage.policy({
       for: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],

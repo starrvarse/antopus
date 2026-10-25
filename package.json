@@ -1,14 +1,14 @@
 {
-  "name": "@bigsur/litedb",
-  "version": "0.2.3",
+  "name": "@bigsur/antopus",
+  "version": "0.2.4",
   "description": "Zero-dependency embedded database in pure TypeScript: SQL, documents, typed ORM, transactions, full-text/vector/geo search, blob storage, RLS and a Studio UI.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/starrvarse/litedb.git"
+    "url": "git+https://github.com/starrvarse/antopus.git"
   },
-  "homepage": "https://github.com/starrvarse/litedb#readme",
+  "homepage": "https://github.com/starrvarse/antopus#readme",
   "bugs": {
-    "url": "https://github.com/starrvarse/litedb/issues"
+    "url": "https://github.com/starrvarse/antopus/issues"
   },
   "type": "module",
   "files": [
@@ -37,7 +37,7 @@
     }
   },
   "bin": {
-    "litedb": "./dist/cli.js"
+    "antopus": "./dist/cli.js"
   },
   "scripts": {
     "build": "tsup",
@@ -47,6 +47,7 @@
     "prepublishOnly": "npm run build"
   },
   "keywords": [
+    "antopus",
     "database",
     "sqlite",
     "embedded",
@@ -64,7 +65,7 @@
     "transactions"
   ],
   "author": "BigSur Corp. (Arif Hussain)",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "dependencies": {},
   "devDependencies": {
     "@types/node": "^22.13.0",

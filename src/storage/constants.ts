@@ -1,11 +1,11 @@
 /**
- * LiteDB Storage Constants
+ * Antopus Storage Constants
  * 
  * Tuned for 4KB page alignment matching modern OS and SSD block sizes.
  */
 
 export const PAGE_SIZE = 4096; // 4 KB
-export const DB_MAGIC = 'LITEDB01'; // 8 bytes magic identifier
+export const DB_MAGIC = 'ANTOPUS1'; // 8 bytes magic identifier
 export const DB_VERSION = 1;
 
 export enum PageType {

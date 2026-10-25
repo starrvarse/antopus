@@ -2,10 +2,10 @@ import { test, describe, before, after } from 'node:test';
 import * as assert from 'node:assert';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { LiteDB, createSearchHandler } from '../index.js';
+import { Antopus, createSearchHandler } from '../index.js';
 
 describe('Elasticsearch-compatible REST API', () => {
-  let db: LiteDB;
+  let db: Antopus;
   let server: http.Server;
   let base: string;
 
@@ -20,7 +20,7 @@ describe('Elasticsearch-compatible REST API', () => {
   };
 
   before(async () => {
-    db = new LiteDB(':memory:');
+    db = new Antopus(':memory:');
     const handler = createSearchHandler(db.search, { basePath: '/es', allowIndexManagement: true });
     server = http.createServer((req, res) => handler(req, res));
     await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));

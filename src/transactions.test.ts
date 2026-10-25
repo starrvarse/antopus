@@ -3,21 +3,21 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { LiteDB } from './index.js';
+import { Antopus } from './index.js';
 
 /** Simulate the process dying: close the files without writing anything that is still in memory */
-function crash(db: LiteDB): void {
+function crash(db: Antopus): void {
   const internals = db as any;
   internals.closed = true;
   internals.log.close();
   internals.vfs.close();
 }
 
-const count = async (db: LiteDB, table: string) => (await db.query(`SELECT * FROM ${table};`)).rows.length;
+const count = async (db: Antopus, table: string) => (await db.query(`SELECT * FROM ${table};`)).rows.length;
 
 describe('Transactions', () => {
   test('db.transaction() commits everything or nothing', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT, balance INTEGER);');
     await db.run('INSERT INTO accounts (id, owner, balance) VALUES (?, ?, ?), (?, ?, ?);', [1, 'ada', 100, 2, 'bob', 50]);
 
@@ -46,7 +46,7 @@ describe('Transactions', () => {
   });
 
   test('a failing statement changes nothing, and auto-increment ids are not used up', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE, name TEXT);');
     await db.run('INSERT INTO users (email, name) VALUES (?, ?);', ['a@x.io', 'A']);
     // The third row collides: the first two must not stay behind
@@ -59,7 +59,7 @@ describe('Transactions', () => {
   });
 
   test('BEGIN / COMMIT / ROLLBACK in SQL', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);');
     await db.exec('BEGIN');
     await db.run('INSERT INTO t (id, v) VALUES (1, ?);', ['one']);
@@ -78,7 +78,7 @@ describe('Transactions', () => {
   });
 
   test('nested transaction() calls join the outer one; failed writes abort it', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT UNIQUE);');
     await db.transaction(async () => {
       await db.run('INSERT INTO t (id, v) VALUES (1, ?);', ['a']);
@@ -95,7 +95,7 @@ describe('Transactions', () => {
   });
 
   test('writers take turns; each transaction sees its own changes', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE counter (id INTEGER PRIMARY KEY, n INTEGER);');
     await db.run('INSERT INTO counter (id, n) VALUES (1, 0);');
     // Read-modify-write in parallel: without one-writer-at-a-time, increments would be lost
@@ -113,7 +113,7 @@ describe('Transactions', () => {
   });
 
   test('search indexes and storage are part of the transaction', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT);');
     const index = await db.search.createIndex('posts', { source: { table: 'posts' } });
     await db.storage.createBucket('files');
@@ -136,7 +136,7 @@ describe('Transactions', () => {
   });
 
   test('a row is not saved if its search index cannot take it', async () => {
-    const db = new LiteDB(':memory:');
+    const db = new Antopus(':memory:');
     await db.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, embedding JSON);');
     const index = await db.search.createIndex('items', { source: { table: 'items' }, mappings: { embedding: { type: 'vector', dims: 3 } } });
     await db.run('INSERT INTO items (id, name, embedding) VALUES (1, ?, ?);', ['ok', [0.1, 0.2, 0.3]]);
@@ -151,13 +151,13 @@ describe('Durability', () => {
   let dir: string;
   let file: string;
   beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'litedb-tx-'));
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'antopus-tx-'));
     file = path.join(dir, 'tx.db');
   });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   test('committed work survives a crash; unfinished work does not', async () => {
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);');
     for (let i = 0; i < 50; i++) await db.run('INSERT INTO t (id, v) VALUES (?, ?);', [i, `row ${i}`]);
     const index = await db.search.createIndex('t', { source: { table: 't' } });
@@ -169,7 +169,7 @@ describe('Durability', () => {
     crash(db);
     assert.ok(fs.statSync(file + '.wal').size > 16, 'the log holds the committed work');
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     assert.strictEqual(await count(db, 't'), 51);
     assert.deepStrictEqual((await db.query('SELECT v FROM t WHERE id = ?;', [100])).rows, [{ v: 'searchable crash survivor' }]);
     assert.strictEqual((await db.search.index('t').search('survivor')).hits.total.value, 1);
@@ -178,30 +178,30 @@ describe('Durability', () => {
     await db.close();
     assert.ok(!fs.existsSync(file + '.wal'), 'a clean close leaves no log behind');
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     assert.strictEqual(await count(db, 't'), 52);
     await db.close();
   });
 
   test('a torn write at the end of the log is ignored', async () => {
-    let db = new LiteDB(file);
+    let db = new Antopus(file);
     await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);');
     await db.run('INSERT INTO t (id, v) VALUES (1, ?);', ['safe']);
     crash(db);
     // Half a record, as if power failed mid-write
     fs.appendFileSync(file + '.wal', Buffer.concat([Buffer.from([1, 0, 0, 0, 9, 9, 9, 9]), Buffer.alloc(900, 7)]));
 
-    db = new LiteDB(file);
+    db = new Antopus(file);
     assert.deepStrictEqual((await db.query('SELECT v FROM t;')).rows, [{ v: 'safe' }]);
     await db.run('INSERT INTO t (id, v) VALUES (2, ?);', ['after']);
     crash(db);
-    db = new LiteDB(file);
+    db = new Antopus(file);
     assert.strictEqual(await count(db, 't'), 2);
     await db.close();
   });
 
   test('transactions bigger than the page cache spill to the log', async () => {
-    let db = new LiteDB({ path: file, bufferPoolSize: 64 });
+    let db = new Antopus({ path: file, bufferPoolSize: 64 });
     await db.exec('CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT);');
     const body = 'x'.repeat(500);
     await db.transaction(async () => {
@@ -221,18 +221,18 @@ describe('Durability', () => {
     assert.deepStrictEqual((await db.query('SELECT body FROM big WHERE id = ?;', [5])).rows, [{ body: body + 5 }]);
     await db.close();
 
-    db = new LiteDB({ path: file, bufferPoolSize: 64 });
+    db = new Antopus({ path: file, bufferPoolSize: 64 });
     assert.strictEqual(await count(db, 'big'), 3000);
     assert.deepStrictEqual((await db.query('SELECT body FROM big WHERE id = ?;', [2999])).rows, [{ body: body + 2999 }]);
     await db.close();
   });
 
   test('synchronous: "full" works the same', async () => {
-    let db = new LiteDB({ path: file, synchronous: 'full' });
+    let db = new Antopus({ path: file, synchronous: 'full' });
     await db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY);');
     await db.run('INSERT INTO t (id) VALUES (1);');
     crash(db);
-    db = new LiteDB(file);
+    db = new Antopus(file);
     assert.strictEqual(await count(db, 't'), 1);
     await db.close();
   });

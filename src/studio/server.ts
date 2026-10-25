@@ -1,5 +1,5 @@
 import * as http from 'node:http';
-import type { LiteDB } from '../index.js';
+import type { Antopus } from '../index.js';
 import { SQL_RESERVED_WORDS } from '../parser/sql.js';
 import { createStorageHandler, StorageHandler } from '../blob/http.js';
 import { createSearchHandler, SearchHandler } from '../search/http.js';
@@ -72,14 +72,14 @@ function icon(name: keyof typeof ICON_PATHS): string {
 }
 
 export class StudioServer {
-  private db: LiteDB;
+  private db: Antopus;
   private server: http.Server | null = null;
   private storageHandler: StorageHandler;
   private searchHandler: SearchHandler;
   public port: number;
   public host: string;
 
-  constructor(db: LiteDB, options?: StudioOptions) {
+  constructor(db: Antopus, options?: StudioOptions) {
     this.db = db;
     this.port = options?.port ?? 5555;
     this.host = options?.host ?? 'localhost';
@@ -431,7 +431,7 @@ export class StudioServer {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>LiteDB Studio</title>
+  <title>Antopus Studio</title>
   <style>
     /* Daylight Mode (Default) */
     :root {
@@ -1757,7 +1757,7 @@ export class StudioServer {
     <div class="sidebar-header">
       <div class="brand-box">
         <span class="brand-icon">${icon('database')}</span>
-        <span>LiteDB Studio</span>
+        <span>Antopus Studio</span>
       </div>
       <button class="icon-btn" onclick="toggleDayLightMode()" title="Toggle theme" id="themeToggleBtn">${icon('sun')}</button>
     </div>
@@ -2193,7 +2193,7 @@ export class StudioServer {
 
     // Daylight / Dark theme
     function initTheme() {
-      const saved = localStorage.getItem('litedb_theme') || 'light';
+      const saved = localStorage.getItem('antopus_theme') || 'light';
       document.documentElement.setAttribute('data-theme', saved);
       updateThemeIcon(saved);
     }
@@ -2202,7 +2202,7 @@ export class StudioServer {
       const current = document.documentElement.getAttribute('data-theme');
       const next = current === 'dark' ? 'light' : 'dark';
       document.documentElement.setAttribute('data-theme', next);
-      localStorage.setItem('litedb_theme', next);
+      localStorage.setItem('antopus_theme', next);
       updateThemeIcon(next);
     }
 
@@ -2408,7 +2408,7 @@ export class StudioServer {
       return 190;
     }
 
-    function colWidthsKey() { return 'litedb_colw:' + currentTable; }
+    function colWidthsKey() { return 'antopus_colw:' + currentTable; }
 
     function loadColWidths() {
       try { return JSON.parse(localStorage.getItem(colWidthsKey()) || '{}'); } catch { return {}; }
