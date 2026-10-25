@@ -1,0 +1,163 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { PAGE_SIZE } from './constants.js';
+
+export interface VFS {
+  readPage(pageId: number): Promise<Uint8Array>;
+  writePage(pageId: number, data: Uint8Array): Promise<void>;
+  allocatePage(): Promise<number>;
+  sync(): Promise<void>;
+  close(): Promise<void>;
+  pageCount(): number;
+  /** Re-read the file size (another process may have grown it) */
+  refresh?(): void;
+}
+
+/**
+ * High-performance In-Memory VFS for `:memory:` databases
+ */
+export class MemoryVFS implements VFS {
+  private pages: Map<number, Uint8Array> = new Map();
+  private totalPages = 0;
+
+  async readPage(pageId: number): Promise<Uint8Array> {
+    const page = this.pages.get(pageId);
+    if (!page) {
+      // Return empty zero-filled 4KB buffer
+      const newPage = new Uint8Array(PAGE_SIZE);
+      this.pages.set(pageId, newPage);
+      if (pageId >= this.totalPages) this.totalPages = pageId + 1;
+      return new Uint8Array(newPage);
+    }
+    // A copy: the cached page is changed in place, the stored one only on commit
+    return new Uint8Array(page);
+  }
+
+  async writePage(pageId: number, data: Uint8Array): Promise<void> {
+    const copy = new Uint8Array(PAGE_SIZE);
+    copy.set(data.subarray(0, PAGE_SIZE));
+    this.pages.set(pageId, copy);
+    if (pageId >= this.totalPages) this.totalPages = pageId + 1;
+  }
+
+  async allocatePage(): Promise<number> {
+    // Page 0 is reserved for the database header and is never handed out
+    const id = Math.max(this.totalPages, 1);
+    this.totalPages = id + 1;
+    this.pages.set(id, new Uint8Array(PAGE_SIZE));
+    return id;
+  }
+
+  async sync(): Promise<void> {
+    // No-op for in-memory
+  }
+
+  async close(): Promise<void> {
+    this.pages.clear();
+    this.totalPages = 0;
+  }
+
+  pageCount(): number {
+    return this.totalPages;
+  }
+}
+
+/**
+ * File-backed VFS using Node's native file system (zero dependencies)
+ */
+export class FileVFS implements VFS {
+  private fd: number | null = null;
+  private filePath: string;
+  private pagesOnDisk = 0;
+
+  constructor(filePath: string) {
+    this.filePath = path.resolve(filePath);
+  }
+
+  async init(): Promise<void> {
+    // Ensure parent directory exists
+    const dir = path.dirname(this.filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    // Open file for read/write (create if not exists)
+    this.fd = fs.openSync(this.filePath, 'r+');
+    const stats = fs.fstatSync(this.fd);
+    this.pagesOnDisk = Math.floor(stats.size / PAGE_SIZE);
+  }
+
+  private ensureOpen(): number {
+    if (this.fd === null) {
+      if (!fs.existsSync(this.filePath)) {
+        fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+        this.fd = fs.openSync(this.filePath, 'w+');
+        this.pagesOnDisk = 0;
+      } else {
+        this.fd = fs.openSync(this.filePath, 'r+');
+        const stats = fs.fstatSync(this.fd);
+        this.pagesOnDisk = Math.floor(stats.size / PAGE_SIZE);
+      }
+    }
+    return this.fd;
+  }
+
+  async readPage(pageId: number): Promise<Uint8Array> {
+    const fd = this.ensureOpen();
+    const buffer = Buffer.alloc(PAGE_SIZE);
+    const offset = pageId * PAGE_SIZE;
+
+    const bytesRead = fs.readSync(fd, buffer, 0, PAGE_SIZE, offset);
+    if (bytesRead < PAGE_SIZE) {
+      // If reading beyond EOF, return zeroed page
+      buffer.fill(0, bytesRead);
+    }
+    return new Uint8Array(buffer.buffer, buffer.byteOffset, PAGE_SIZE);
+  }
+
+  async writePage(pageId: number, data: Uint8Array): Promise<void> {
+    const fd = this.ensureOpen();
+    const offset = pageId * PAGE_SIZE;
+    const buf = Buffer.from(data.buffer, data.byteOffset, PAGE_SIZE);
+    fs.writeSync(fd, buf, 0, PAGE_SIZE, offset);
+
+    if (pageId >= this.pagesOnDisk) {
+      this.pagesOnDisk = pageId + 1;
+    }
+  }
+
+  async allocatePage(): Promise<number> {
+    this.ensureOpen();
+    // Page 0 is reserved for the database header. On a brand-new file it may be
+    // cached in the buffer pool but not yet written, so never allocate it here.
+    const pageId = Math.max(this.pagesOnDisk, 1);
+    this.pagesOnDisk = pageId + 1;
+    const empty = new Uint8Array(PAGE_SIZE);
+    await this.writePage(pageId, empty);
+    return pageId;
+  }
+
+  async sync(): Promise<void> {
+    if (this.fd !== null) {
+      fs.fsyncSync(this.fd);
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.fd !== null) {
+      fs.fsyncSync(this.fd);
+      fs.closeSync(this.fd);
+      this.fd = null;
+    }
+  }
+
+  pageCount(): number {
+    this.ensureOpen();
+    return this.pagesOnDisk;
+  }
+
+  refresh(): void {
+    const fd = this.ensureOpen();
+    this.pagesOnDisk = Math.max(this.pagesOnDisk, Math.floor(fs.fstatSync(fd).size / PAGE_SIZE));
+  }
+}

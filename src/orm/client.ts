@@ -1,0 +1,1381 @@
+import * as crypto from 'node:crypto';
+import type { Catalog, TableSchema } from '../engine/catalog.js';
+import type { QueryExecutor } from '../engine/executor.js';
+import type { ColumnDef, WhereClause, BinaryOp, ASTStatement } from '../parser/sql.js';
+import type { BlobStorage, BlobFile } from '../blob/storage.js';
+import type { SearchEngine, SearchRequest, FieldMapping } from '../search/engine.js';
+import { SYSTEM_CONTEXT } from '../rls/rls.js';
+import {
+  Field, Relation, FieldConfig, FileRef, OnDelete, RelationKind, SchemaDef,
+  AggregateArgs, AggregateResult, CreateData, FindManyArgs, FindUniqueArgs, GroupByArgs, GroupByResult,
+  Include, Payload, Select, UpdateData, Where, WhereUnique,
+} from './schema.js';
+
+/** What went wrong, for callers that want to react to specific failures */
+export type OrmErrorCode = 'NOT_FOUND' | 'UNIQUE' | 'VALIDATION' | 'FOREIGN_KEY' | 'RESTRICT' | 'SCHEMA';
+
+export class OrmError extends Error {
+  constructor(public readonly code: OrmErrorCode, message: string) {
+    super(message);
+    this.name = 'OrmError';
+  }
+}
+
+/** @internal What the ORM needs from the database */
+export interface OrmHost {
+  catalog: Catalog;
+  executor: QueryExecutor;
+  storage: BlobStorage;
+  search: SearchEngine;
+  ready: () => Promise<void>;
+  transaction<T>(fn: () => Promise<T>): Promise<T>;
+  hasSelectPolicy(table: string): boolean;
+}
+
+type RawRow = Record<string, any>;
+type Ctx = unknown;
+
+interface FieldMeta extends FieldConfig {
+  name: string;
+}
+
+interface RelationMeta {
+  name: string;
+  kind: RelationKind;
+  target: string;
+  optional: boolean;
+  onDelete: OnDelete;
+  /** belongsTo: foreign key column on this model; hasMany/hasOne: on the target */
+  fk?: string;
+  /** manyToMany: link table and which of its columns holds this side and the other side */
+  join?: { table: string; self: 'a' | 'b'; other: 'a' | 'b' };
+}
+
+interface ModelMeta {
+  name: string;
+  table: string;
+  pk: string;
+  pkKind: 'id' | 'uuid';
+  fields: Map<string, FieldMeta>;
+  relations: Map<string, RelationMeta>;
+  /** Foreign key columns (belongsTo) by column name */
+  fks: Map<string, RelationMeta>;
+  /** belongsTo relations of other models that point at this one */
+  incoming: { model: string; rel: RelationMeta }[];
+  /** Columns that must be unique (fields and hasOne foreign keys) */
+  uniqueColumns: Set<string>;
+  searchIndex: string | null;
+}
+
+const MODEL_NAME = /^[A-Za-z][A-Za-z0-9_]{0,62}$/;
+const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
+const FILTER_KEYS = new Set(['equals', 'not', 'in', 'notIn', 'lt', 'lte', 'gt', 'gte', 'contains', 'startsWith', 'endsWith', 'mode', 'has']);
+/** IN lists up to this size become one index lookup per value; longer ones a scan */
+const MAX_IN_LOOKUPS = 500;
+
+const SQL_TYPES: Record<string, string> = {
+  id: 'INTEGER', uuid: 'TEXT', string: 'TEXT', text: 'TEXT', enum: 'TEXT', int: 'INTEGER', float: 'REAL',
+  boolean: 'BOOLEAN', date: 'INTEGER', json: 'JSON', file: 'JSON', bytes: 'BLOB',
+};
+
+// ---------- Schema analysis ----------
+
+function analyze(schema: SchemaDef): Map<string, ModelMeta> {
+  const models = new Map<string, ModelMeta>();
+  for (const [name, def] of Object.entries(schema)) {
+    if (!MODEL_NAME.test(name)) throw new OrmError('SCHEMA', `Invalid model name "${name}" (letters, digits and _; starting with a letter)`);
+    const meta: ModelMeta = {
+      name, table: name, pk: '', pkKind: 'id', fields: new Map(), relations: new Map(), fks: new Map(),
+      incoming: [], uniqueColumns: new Set(), searchIndex: null,
+    };
+    for (const [key, value] of Object.entries(def)) {
+      if (!FIELD_NAME.test(key)) throw new OrmError('SCHEMA', `Invalid field name "${name}.${key}"`);
+      if (value instanceof Field) {
+        const f: FieldMeta = { ...value.config, name: key };
+        if (f.kind === 'id' || f.kind === 'uuid') {
+          if (meta.pk) throw new OrmError('SCHEMA', `Model ${name} has two primary keys (${meta.pk}, ${key})`);
+          meta.pk = key;
+          meta.pkKind = f.kind;
+        }
+        if (f.unique) meta.uniqueColumns.add(key);
+        meta.fields.set(key, f);
+      } else if (value instanceof Relation) {
+        const c = value.config;
+        meta.relations.set(key, {
+          name: key,
+          kind: c.kind,
+          target: c.target,
+          optional: c.optional,
+          onDelete: c.onDelete ?? (c.optional ? 'setNull' : 'restrict'),
+          fk: c.kind === 'belongsTo' ? `${key}Id` : undefined,
+          ...(c.by ? { by: c.by } : {}),
+        } as RelationMeta);
+      } else {
+        throw new OrmError('SCHEMA', `${name}.${key} is not a field or relation (use t.string(), t.belongsTo(...), ...)`);
+      }
+    }
+    if (!meta.pk) throw new OrmError('SCHEMA', `Model ${name} needs a primary key: add id: t.id() or id: t.uuid()`);
+    for (const rel of meta.relations.values()) {
+      if (rel.fk && meta.fields.has(rel.fk)) throw new OrmError('SCHEMA', `${name}.${rel.name} adds the column ${rel.fk}, which is already a field`);
+      if (rel.fk) meta.fks.set(rel.fk, rel);
+    }
+    models.set(name, meta);
+  }
+
+  for (const meta of models.values()) {
+    for (const rel of meta.relations.values()) {
+      const target = models.get(rel.target);
+      if (!target) throw new OrmError('SCHEMA', `${meta.name}.${rel.name} points to unknown model "${rel.target}"`);
+      const by = (rel as RelationMeta & { by?: string }).by;
+      if (rel.kind === 'belongsTo') {
+        target.incoming.push({ model: meta.name, rel });
+      } else if (rel.kind === 'hasMany' || rel.kind === 'hasOne') {
+        const candidates = [...target.relations.values()].filter(r => r.kind === 'belongsTo' && r.target === meta.name && (!by || r.name === by));
+        if (candidates.length !== 1) {
+          throw new OrmError('SCHEMA', candidates.length === 0
+            ? `${meta.name}.${rel.name} needs a matching belongsTo on ${target.name}, e.g. ${lower(meta.name)}: t.belongsTo('${meta.name}')`
+            : `${meta.name}.${rel.name}: ${target.name} has several belongsTo('${meta.name}'); pick one with { by: '${candidates[0].name}' }`);
+        }
+        rel.fk = candidates[0].fk;
+        if (rel.kind === 'hasOne') target.uniqueColumns.add(rel.fk!);
+      } else {
+        const candidates = [...target.relations.values()].filter(r => r.kind === 'manyToMany' && r.target === meta.name && r !== rel && (!by || r.name === by));
+        if (candidates.length > 1) throw new OrmError('SCHEMA', `${meta.name}.${rel.name}: pick the matching relation on ${target.name} with { by: ... }`);
+        const self = `${meta.name}_${rel.name}`;
+        if (candidates.length === 1) {
+          const other = `${target.name}_${candidates[0].name}`;
+          const [first, second] = [self, other].sort();
+          rel.join = { table: `_link_${first}__${second}`, self: first === self ? 'a' : 'b', other: first === self ? 'b' : 'a' };
+        } else {
+          rel.join = { table: `_link_${self}`, self: 'a', other: 'b' };
+        }
+      }
+    }
+  }
+
+  for (const meta of models.values()) {
+    const searchable = [...meta.fields.values()].filter(f => f.search);
+    if (searchable.length) meta.searchIndex = `orm_${meta.name.toLowerCase()}`;
+  }
+  return models;
+}
+
+function lower(name: string): string {
+  return name.charAt(0).toLowerCase() + name.slice(1);
+}
+
+// ---------- Values ----------
+
+function isPlainObject(v: unknown): v is Record<string, any> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date) && !(v instanceof Uint8Array);
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a instanceof Uint8Array && b instanceof Uint8Array) return a.length === b.length && a.every((x, i) => x === b[i]);
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** A value as it is stored (dates as milliseconds) */
+function toStorage(model: string, f: FieldMeta, value: unknown): unknown {
+  const where = `${model}.${f.name}`;
+  if (value === null || value === undefined) {
+    if (!f.optional) throw new OrmError('VALIDATION', `${where} cannot be null`);
+    return null;
+  }
+  const fail = (expected: string): never => {
+    throw new OrmError('VALIDATION', `Invalid value for ${where}: expected ${expected}, got ${JSON.stringify(value)}`);
+  };
+  switch (f.kind) {
+    case 'string':
+    case 'text':
+    case 'uuid':
+      return typeof value === 'string' ? value : fail('a string');
+    case 'enum':
+      return typeof value === 'string' && f.values!.includes(value) ? value : fail(`one of ${f.values!.map(v => JSON.stringify(v)).join(', ')}`);
+    case 'id':
+    case 'int':
+      return Number.isSafeInteger(value) ? value : fail('an integer');
+    case 'float':
+      return typeof value === 'number' && Number.isFinite(value) ? value : fail('a number');
+    case 'boolean':
+      return typeof value === 'boolean' ? value : fail('true or false');
+    case 'date': {
+      const ms = value instanceof Date ? value.getTime() : typeof value === 'string' ? Date.parse(value) : typeof value === 'number' ? value : NaN;
+      return Number.isFinite(ms) ? ms : fail('a date');
+    }
+    case 'bytes':
+      return value instanceof Uint8Array ? new Uint8Array(value) : fail('a Uint8Array');
+    case 'json':
+      try {
+        return JSON.parse(JSON.stringify(value));
+      } catch {
+        return fail('JSON-serializable data');
+      }
+    case 'file':
+      return value;
+  }
+}
+
+/** A stored value as the app sees it */
+function fromStorage(f: FieldMeta | undefined, raw: unknown): unknown {
+  if (raw === undefined || raw === null) return null;
+  if (f?.kind === 'date' && typeof raw === 'number') return new Date(raw);
+  return raw;
+}
+
+/** A filter value in storage terms (dates as milliseconds); arrays element-wise */
+function comparable(f: FieldMeta | undefined, value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(v => comparable(f, v));
+  if (f?.kind === 'date' && value !== null && value !== undefined) {
+    const ms = value instanceof Date ? value.getTime() : typeof value === 'string' ? Date.parse(value) : value;
+    if (typeof ms !== 'number' || !Number.isFinite(ms)) throw new OrmError('VALIDATION', `Invalid date in filter on ${f.name}: ${JSON.stringify(value)}`);
+    return ms;
+  }
+  return value;
+}
+
+function compareRaw(a: unknown, b: unknown): number {
+  const an = a === null || a === undefined;
+  const bn = b === null || b === undefined;
+  if (an || bn) return an === bn ? 0 : an ? -1 : 1;
+  if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
+  return (a as any) < (b as any) ? -1 : (a as any) > (b as any) ? 1 : 0;
+}
+
+function translateDbError(err: unknown, meta: ModelMeta, table: TableSchema | undefined): never {
+  const message = err instanceof Error ? err.message : String(err);
+  const unique = /Unique constraint violation: duplicate (?:value "(.*)" on index "([^"]*)"|key "(.*)")/.exec(message);
+  if (unique) {
+    const column = unique[2] ? [...(table?.indexes.values() ?? [])].find(i => i.name === unique[2])?.column ?? unique[2] : meta.pk;
+    throw new OrmError('UNIQUE', `Unique constraint failed on ${meta.name}.${column} (value ${JSON.stringify(unique[1] ?? unique[3])} is taken)`);
+  }
+  throw err;
+}
+
+// ---------- The engine shared by all clients ----------
+
+/** @internal */
+export class OrmEngine {
+  readonly models: Map<string, ModelMeta>;
+  readonly ready: Promise<void>;
+
+  constructor(private host: OrmHost, schema: SchemaDef) {
+    this.models = analyze(schema);
+    this.ready = (async () => {
+      await host.ready();
+      await host.transaction(() => this.sync());
+    })();
+    // Failures surface on the first query; do not crash the process meanwhile
+    this.ready.catch(() => {});
+  }
+
+  model(name: string): ModelMeta {
+    return this.models.get(name)!;
+  }
+
+  // ---------- Automatic migration ----------
+
+  private columnsOf(meta: ModelMeta): ColumnDef[] {
+    const columns: ColumnDef[] = [];
+    for (const f of meta.fields.values()) {
+      columns.push({
+        name: f.name,
+        type: SQL_TYPES[f.kind],
+        ...(f.kind === 'id' || f.kind === 'uuid' ? { isPrimaryKey: true } : {}),
+        ...(f.kind === 'id' ? { isAutoIncrement: true } : {}),
+        ...(!f.optional && f.kind !== 'file' && f.kind !== 'id' && f.kind !== 'uuid' ? { isNotNull: true } : {}),
+        ...(meta.uniqueColumns.has(f.name) ? { isUnique: true } : {}),
+      });
+    }
+    for (const rel of meta.fks.values()) {
+      const target = this.model(rel.target);
+      columns.push({
+        name: rel.fk!,
+        type: target.pkKind === 'id' ? 'INTEGER' : 'TEXT',
+        ...(!rel.optional ? { isNotNull: true } : {}),
+        ...(meta.uniqueColumns.has(rel.fk!) ? { isUnique: true } : {}),
+      });
+    }
+    return columns;
+  }
+
+  /**
+   * Bring the database in line with the schema: create tables, add new columns (filling in
+   * defaults), add indexes, link tables, storage buckets and search indexes. Nothing is ever
+   * dropped, so removing a field from the schema keeps its data.
+   */
+  private async sync(): Promise<void> {
+    const { catalog, executor } = this.host;
+    for (const meta of this.models.values()) {
+      const columns = this.columnsOf(meta);
+      let table = catalog.getTable(meta.table);
+      if (!table) {
+        table = await catalog.createTable(meta.table, columns.map(c => ({ ...c })));
+      } else {
+        const existing = table.columns.find(c => c.isPrimaryKey);
+        if (existing && existing.name !== meta.pk) {
+          throw new OrmError('SCHEMA', `Table ${meta.table} already exists with primary key "${existing.name}", but the model uses "${meta.pk}"`);
+        }
+        const missing = columns.filter(c => !table!.columns.some(e => e.name === c.name));
+        if (missing.length) await this.addColumns(meta, table, missing);
+      }
+      // Indexes for unique fields, .index() fields and foreign keys
+      const wanted: { column: string; unique: boolean }[] = [];
+      for (const f of meta.fields.values()) {
+        if (f.name === meta.pk) continue;
+        if (meta.uniqueColumns.has(f.name)) wanted.push({ column: f.name, unique: true });
+        else if (f.index) wanted.push({ column: f.name, unique: false });
+      }
+      for (const rel of meta.fks.values()) wanted.push({ column: rel.fk!, unique: meta.uniqueColumns.has(rel.fk!) });
+      for (const w of wanted) {
+        if (table.indexes.has(w.column)) continue;
+        await executor.execute({ type: 'CREATE_INDEX', indexName: `idx_${meta.table}_${w.column}`, tableName: meta.table, column: w.column, isUnique: w.unique, ifNotExists: true } as ASTStatement);
+      }
+    }
+
+    // Link tables of many-to-many relations
+    const linkTables = new Map<string, { a: string; b: string }>();
+    for (const meta of this.models.values()) {
+      for (const rel of meta.relations.values()) {
+        if (!rel.join) continue;
+        const types = { [rel.join.self]: meta.pkKind, [rel.join.other]: this.model(rel.target).pkKind } as Record<'a' | 'b', 'id' | 'uuid'>;
+        linkTables.set(rel.join.table, { a: types.a === 'id' ? 'INTEGER' : 'TEXT', b: types.b === 'id' ? 'INTEGER' : 'TEXT' });
+      }
+    }
+    for (const [name, types] of linkTables) {
+      if (catalog.getTable(name)) continue;
+      await catalog.createTable(name, [
+        { name: 'id', type: 'TEXT', isPrimaryKey: true },
+        { name: 'a', type: types.a, isNotNull: true },
+        { name: 'b', type: types.b, isNotNull: true },
+      ]);
+      for (const column of ['a', 'b']) {
+        await executor.execute({ type: 'CREATE_INDEX', indexName: `idx_${name}_${column}`, tableName: name, column, isUnique: false, ifNotExists: true } as ASTStatement);
+      }
+    }
+
+    // Buckets for file fields
+    const buckets = new Set([...this.models.values()].flatMap(m => [...m.fields.values()].filter(f => f.kind === 'file').map(f => f.bucket!)));
+    if (buckets.size) {
+      const existing = new Set((await this.host.storage.listBuckets()).map(b => b.name));
+      for (const bucket of buckets) if (!existing.has(bucket)) await this.host.storage.createBucket(bucket);
+    }
+
+    // Search indexes that follow the tables
+    for (const meta of this.models.values()) {
+      if (!meta.searchIndex) continue;
+      const mappings: Record<string, FieldMapping> = {};
+      for (const f of meta.fields.values()) {
+        if (!f.search) continue;
+        mappings[f.name] = f.search.type === 'keyword' ? { type: 'keyword' } : { type: 'text', keyword: true, ...(f.search.analyzer ? { analyzer: f.search.analyzer } : {}) };
+      }
+      await this.host.search.defineIndex(meta.searchIndex, { source: { table: meta.table }, fields: Object.keys(mappings), mappings, dynamic: false });
+    }
+  }
+
+  private async addColumns(meta: ModelMeta, table: TableSchema, missing: ColumnDef[]): Promise<void> {
+    table.columns.push(...missing.map(c => ({ ...c, isNotNull: false, isUnique: false })));
+    await this.host.catalog.saveTableState(table);
+    // Existing rows get the default of each new field that has one
+    const fills = missing.map(c => meta.fields.get(c.name)).filter((f): f is FieldMeta => !!f && f.hasDefault && f.kind !== 'id' && f.kind !== 'uuid');
+    if (!fills.length || (await table.btree.count()) === 0) return;
+    const rows: RawRow[] = [];
+    for await (const entry of table.btree.scan()) rows.push(this.host.executor.deserializeRow(table, entry.value));
+    for (const row of rows) {
+      const set: Record<string, unknown> = {};
+      for (const f of fills) set[f.name] = this.defaultValue(meta, f);
+      await this.updateRow(meta, row[meta.pk], set, SYSTEM_CONTEXT);
+    }
+  }
+
+  defaultValue(meta: ModelMeta, f: FieldMeta): unknown {
+    if (f.kind === 'uuid') return crypto.randomUUID();
+    const d = f.default;
+    if (d === 'now' && f.kind === 'date') return Date.now();
+    const value = typeof d === 'function' ? (d as () => unknown)() : d;
+    return toStorage(meta.name, f, typeof value === 'object' && value !== null && !(value instanceof Date) ? structuredClone(value) : value);
+  }
+
+  // ---------- Low-level reads and writes (through the executor: RLS, indexes, search sync) ----------
+
+  async select(meta: ModelMeta | string, where: WhereClause[], params: unknown[], ctx: Ctx, opts: { orderBy?: { column: string; direction: 'ASC' | 'DESC' }; limit?: number; offset?: number } = {}): Promise<RawRow[]> {
+    const table = typeof meta === 'string' ? meta : meta.table;
+    const result = await this.host.executor.execute({ type: 'SELECT', columns: ['*'], tableName: table, where, ...opts } as ASTStatement, params, ctx);
+    return result.rows;
+  }
+
+  async insertRow(meta: ModelMeta, row: RawRow, ctx: Ctx): Promise<unknown> {
+    const columns = Object.keys(row);
+    try {
+      const result = await this.host.executor.execute({ type: 'INSERT', tableName: meta.table, columns, values: [columns.map(() => '?')] } as ASTStatement, columns.map(c => row[c]), ctx);
+      return meta.pkKind === 'id' ? row[meta.pk] ?? result.insertId : row[meta.pk];
+    } catch (err) {
+      translateDbError(err, meta, this.host.catalog.getTable(meta.table));
+    }
+  }
+
+  async updateRow(meta: ModelMeta, pk: unknown, set: Record<string, unknown>, ctx: Ctx): Promise<void> {
+    const columns = Object.keys(set);
+    if (!columns.length) return;
+    try {
+      await this.host.executor.execute(
+        { type: 'UPDATE', tableName: meta.table, set: Object.fromEntries(columns.map(c => [c, '?'])), where: [{ column: meta.pk, operator: '=', value: '?' }] } as ASTStatement,
+        [...columns.map(c => set[c]), pk],
+        ctx
+      );
+    } catch (err) {
+      translateDbError(err, meta, this.host.catalog.getTable(meta.table));
+    }
+  }
+
+  async deleteRow(table: string, pkColumn: string, pk: unknown, ctx: Ctx): Promise<void> {
+    await this.host.executor.execute({ type: 'DELETE', tableName: table, where: [{ column: pkColumn, operator: '=', value: '?' }] } as ASTStatement, [pk], ctx);
+  }
+
+  /** One record by primary key, whatever row-level security says (integrity checks) */
+  async rawByPk(meta: ModelMeta, pk: unknown): Promise<RawRow | null> {
+    if (pk === null || pk === undefined) return null;
+    return (await this.select(meta, [{ column: meta.pk, operator: '=', value: '?' }], [pk], SYSTEM_CONTEXT))[0] ?? null;
+  }
+
+  // ---------- Filtering ----------
+
+  /**
+   * Turn a where object into a row test. Relation filters are resolved first (one query per
+   * relation filter), so testing rows afterwards needs no I/O.
+   */
+  async compileWhere(meta: ModelMeta, where: Record<string, any> | undefined, ctx: Ctx): Promise<(row: RawRow) => boolean> {
+    if (!where) return () => true;
+    if (!isPlainObject(where)) throw new OrmError('VALIDATION', `where must be an object`);
+    const tests: ((row: RawRow) => boolean)[] = [];
+    for (const [key, cond] of Object.entries(where)) {
+      if (cond === undefined) continue;
+      if (key === 'AND') {
+        const parts = await Promise.all((Array.isArray(cond) ? cond : [cond]).map(w => this.compileWhere(meta, w, ctx)));
+        tests.push(row => parts.every(p => p(row)));
+      } else if (key === 'OR') {
+        const parts = await Promise.all((cond as any[]).map(w => this.compileWhere(meta, w, ctx)));
+        tests.push(row => parts.some(p => p(row)));
+      } else if (key === 'NOT') {
+        const parts = await Promise.all((Array.isArray(cond) ? cond : [cond]).map(w => this.compileWhere(meta, w, ctx)));
+        tests.push(row => !parts.some(p => p(row)));
+      } else if (meta.relations.has(key)) {
+        tests.push(await this.relationTest(meta, meta.relations.get(key)!, cond, ctx));
+      } else if (meta.fields.has(key) || meta.fks.has(key)) {
+        tests.push(this.scalarTest(meta.fields.get(key), key, cond));
+      } else {
+        throw new OrmError('VALIDATION', `Unknown field "${key}" in where for ${meta.name}`);
+      }
+    }
+    return row => tests.every(t => t(row));
+  }
+
+  private scalarTest(f: FieldMeta | undefined, column: string, cond: unknown): (row: RawRow) => boolean {
+    const isFilter = isPlainObject(cond) && Object.keys(cond).length > 0 && Object.keys(cond).every(k => FILTER_KEYS.has(k)) && f?.kind !== 'json'
+      || (isPlainObject(cond) && f?.kind === 'json' && Object.keys(cond).some(k => FILTER_KEYS.has(k)) && Object.keys(cond).every(k => FILTER_KEYS.has(k)));
+    if (!isFilter) {
+      const expected = comparable(f, cond);
+      return row => (expected === null ? row[column] === null || row[column] === undefined : deepEqual(row[column], expected));
+    }
+    const c = cond as Record<string, any>;
+    const insensitive = c.mode === 'insensitive';
+    const norm = (v: unknown) => (insensitive && typeof v === 'string' ? v.toLowerCase() : v);
+    const tests: ((v: any) => boolean)[] = [];
+    if ('equals' in c) {
+      const e = comparable(f, c.equals);
+      tests.push(v => (e === null ? v === null || v === undefined : insensitive ? norm(v) === norm(e) : deepEqual(v, e)));
+    }
+    if ('not' in c) {
+      const inner = this.scalarTest(f, column, isPlainObject(c.not) && f?.kind !== 'json' ? { ...c.not, ...(insensitive ? { mode: 'insensitive' } : {}) } : c.not);
+      tests.push(v => !inner({ [column]: v }));
+    }
+    if (c.in !== undefined) {
+      const list = (comparable(f, c.in) as unknown[]).map(norm);
+      tests.push(v => list.some(x => deepEqual(norm(v), x)));
+    }
+    if (c.notIn !== undefined) {
+      const list = (comparable(f, c.notIn) as unknown[]).map(norm);
+      tests.push(v => !list.some(x => deepEqual(norm(v), x)));
+    }
+    for (const op of ['lt', 'lte', 'gt', 'gte'] as const) {
+      if (c[op] === undefined) continue;
+      const bound = norm(comparable(f, c[op]));
+      tests.push(v => {
+        if (v === null || v === undefined) return false;
+        const cmp = compareRaw(norm(v), bound);
+        return op === 'lt' ? cmp < 0 : op === 'lte' ? cmp <= 0 : op === 'gt' ? cmp > 0 : cmp >= 0;
+      });
+    }
+    for (const op of ['contains', 'startsWith', 'endsWith'] as const) {
+      if (c[op] === undefined) continue;
+      const needle = norm(String(c[op])) as string;
+      tests.push(v => {
+        if (typeof v !== 'string') return false;
+        const s = norm(v) as string;
+        return op === 'contains' ? s.includes(needle) : op === 'startsWith' ? s.startsWith(needle) : s.endsWith(needle);
+      });
+    }
+    if (c.has !== undefined) tests.push(v => Array.isArray(v) && v.some(x => deepEqual(x, c.has)));
+    return row => tests.every(t => t(row[column]));
+  }
+
+  private async relationTest(meta: ModelMeta, rel: RelationMeta, cond: any, ctx: Ctx): Promise<(row: RawRow) => boolean> {
+    const target = this.model(rel.target);
+    const pkSet = async (where: any) => new Set((await this.queryRows(target, where, ctx)).map(r => key(r[target.pk])));
+
+    if (rel.kind === 'belongsTo') {
+      const { is, isNot } = toOneFilter(cond);
+      const tests: ((row: RawRow) => boolean)[] = [];
+      if (is !== undefined) {
+        if (is === null) tests.push(row => row[rel.fk!] === null || row[rel.fk!] === undefined);
+        else {
+          const ids = await pkSet(is);
+          tests.push(row => ids.has(key(row[rel.fk!])));
+        }
+      }
+      if (isNot !== undefined) {
+        if (isNot === null) tests.push(row => row[rel.fk!] !== null && row[rel.fk!] !== undefined);
+        else {
+          const ids = await pkSet(isNot);
+          tests.push(row => !ids.has(key(row[rel.fk!])));
+        }
+      }
+      return row => tests.every(t => t(row));
+    }
+
+    // Parents (by primary key) that have at least one related record matching `where`
+    const parentsWith = async (where: any): Promise<Set<string>> => {
+      if (rel.join) {
+        const ids = (await this.queryRows(target, where, ctx)).map(r => r[target.pk]);
+        const links = await this.linksFor(rel, 'other', ids);
+        return new Set(links.map(l => key(l[rel.join!.self])));
+      }
+      const rows = await this.queryRows(target, where, ctx);
+      return new Set(rows.map(r => key(r[rel.fk!])));
+    };
+
+    if (rel.kind === 'hasOne') {
+      const { is, isNot } = toOneFilter(cond);
+      const tests: ((row: RawRow) => boolean)[] = [];
+      if (is !== undefined) {
+        const set = await parentsWith(is ?? {});
+        tests.push(is === null ? row => !set.has(key(row[meta.pk])) : row => set.has(key(row[meta.pk])));
+      }
+      if (isNot !== undefined) {
+        const set = await parentsWith(isNot ?? {});
+        tests.push(isNot === null ? row => set.has(key(row[meta.pk])) : row => !set.has(key(row[meta.pk])));
+      }
+      return row => tests.every(t => t(row));
+    }
+
+    if (!isPlainObject(cond)) throw new OrmError('VALIDATION', `Filter on ${meta.name}.${rel.name} needs some, every or none`);
+    const tests: ((row: RawRow) => boolean)[] = [];
+    if (cond.some !== undefined) {
+      const set = await parentsWith(cond.some);
+      tests.push(row => set.has(key(row[meta.pk])));
+    }
+    if (cond.none !== undefined) {
+      const set = await parentsWith(cond.none);
+      tests.push(row => !set.has(key(row[meta.pk])));
+    }
+    if (cond.every !== undefined) {
+      const violators = await parentsWith({ NOT: cond.every });
+      tests.push(row => !violators.has(key(row[meta.pk])));
+    }
+    return row => tests.every(t => t(row));
+  }
+
+  /**
+   * Conditions the executor can use to narrow its scan (primary key / index lookups and
+   * ranges). Rows are still tested against the full filter afterwards.
+   */
+  private pushdown(meta: ModelMeta, where: Record<string, any> | undefined): { clauses: WhereClause[]; params: unknown[]; inLookup?: { column: string; values: unknown[] }; exact: boolean } {
+    const clauses: WhereClause[] = [];
+    const params: unknown[] = [];
+    let inLookup: { column: string; values: unknown[] } | undefined;
+    let exact = true;
+    const table = this.host.catalog.getTable(meta.table);
+    const visit = (w: Record<string, any> | undefined) => {
+      if (!w) return;
+      for (const [k, cond] of Object.entries(w)) {
+        if (cond === undefined) continue;
+        if (k === 'AND') {
+          for (const sub of Array.isArray(cond) ? cond : [cond]) visit(sub);
+          continue;
+        }
+        const f = meta.fields.get(k);
+        const isColumn = !!f || meta.fks.has(k);
+        if (!isColumn || f?.kind === 'json' || f?.kind === 'bytes' || f?.kind === 'file') {
+          exact = false;
+          continue;
+        }
+        const primitive = (v: unknown) => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v instanceof Date;
+        const add = (op: BinaryOp, v: unknown) => {
+          clauses.push({ column: k, operator: op, value: '?' });
+          params.push(comparable(f, v));
+        };
+        if (primitive(cond)) {
+          add('=', cond);
+          continue;
+        }
+        if (!isPlainObject(cond) || cond.mode === 'insensitive') {
+          exact = false;
+          continue;
+        }
+        let used = false;
+        for (const [op, sym] of [['equals', '='], ['lt', '<'], ['lte', '<='], ['gt', '>'], ['gte', '>=']] as const) {
+          if (primitive(cond[op])) {
+            add(sym, cond[op]);
+            used = true;
+          }
+        }
+        const indexed = k === meta.pk || table?.indexes.has(k);
+        if (Array.isArray(cond.in) && indexed && !inLookup && cond.in.length <= MAX_IN_LOOKUPS && cond.in.every(primitive)) {
+          inLookup = { column: k, values: comparable(f, cond.in) as unknown[] };
+          used = true;
+        }
+        if (!used || Object.keys(cond).some(op => !['equals', 'lt', 'lte', 'gt', 'gte', 'in'].includes(op))) exact = false;
+      }
+    };
+    visit(where);
+    if (where && Object.keys(where).some(k => k === 'OR' || k === 'NOT' || meta.relations.has(k))) exact = false;
+    return { clauses, params, inLookup, exact: exact && !inLookup };
+  }
+
+  /** Records matching a filter (row-level security applied with ctx), unsorted */
+  async queryRows(meta: ModelMeta, where: Record<string, any> | undefined, ctx: Ctx, stream?: { take?: number; skip?: number; direction?: 'ASC' | 'DESC' }): Promise<RawRow[]> {
+    const test = await this.compileWhere(meta, where, ctx);
+    const { clauses, params, inLookup, exact } = this.pushdown(meta, where);
+    let rows: RawRow[];
+    if (inLookup) {
+      const seen = new Set<string>();
+      rows = [];
+      for (const value of inLookup.values) {
+        for (const row of await this.select(meta, [...clauses, { column: inLookup.column, operator: '=', value: '?' }], [...params, value], ctx)) {
+          const k = key(row[meta.pk]);
+          if (!seen.has(k)) {
+            seen.add(k);
+            rows.push(row);
+          }
+        }
+      }
+    } else if (stream && exact) {
+      // Fully handled by the executor: it can stop early
+      rows = await this.select(meta, clauses, params, ctx, {
+        orderBy: { column: meta.pk, direction: stream.direction ?? 'ASC' },
+        ...(stream.take !== undefined ? { limit: stream.take } : {}),
+        ...(stream.skip ? { offset: stream.skip } : {}),
+      });
+    } else {
+      rows = await this.select(meta, clauses, params, ctx);
+    }
+    return rows.filter(test);
+  }
+
+  /** findMany semantics: filter, order, cursor, skip, take, distinct */
+  async findRows(meta: ModelMeta, args: Record<string, any>, ctx: Ctx): Promise<RawRow[]> {
+    const orderBy = normalizeOrderBy(args.orderBy);
+    for (const o of orderBy) {
+      if (!meta.fields.has(o.field) && !meta.fks.has(o.field)) throw new OrmError('VALIDATION', `Cannot order ${meta.name} by "${o.field}"`);
+    }
+    const take: number | undefined = args.take;
+    const skip: number = args.skip ?? 0;
+    const simple = !args.cursor && !args.distinct && (take === undefined || take >= 0) &&
+      (orderBy.length === 0 || (orderBy.length === 1 && orderBy[0].field === meta.pk));
+    if (simple && this.pushdown(meta, args.where).exact) {
+      // The executor walks the primary key in order and stops after `take` records
+      const direction = orderBy[0]?.dir === 'desc' ? 'DESC' : 'ASC';
+      return this.queryRows(meta, args.where, ctx, { take, skip, direction });
+    }
+    return paginate(meta, await this.queryRows(meta, args.where, ctx), { ...args, orderBy }, false);
+  }
+
+  async findUniqueRow(meta: ModelMeta, where: Record<string, any>, ctx: Ctx): Promise<RawRow | null> {
+    if (!isPlainObject(where)) throw new OrmError('VALIDATION', `${meta.name}: where must identify one record`);
+    const uniqueKeys = [meta.pk, ...meta.uniqueColumns];
+    if (!uniqueKeys.some(k => where[k] !== undefined && !isPlainObject(where[k]))) {
+      throw new OrmError('VALIDATION', `${meta.name}: findUnique needs ${uniqueKeys.join(' or ')} in where`);
+    }
+    return (await this.queryRows(meta, where, ctx))[0] ?? null;
+  }
+
+  // ---------- Links (many-to-many) ----------
+
+  async linksFor(rel: RelationMeta, side: 'self' | 'other', ids: unknown[]): Promise<RawRow[]> {
+    const column = side === 'self' ? rel.join!.self : rel.join!.other;
+    if (!ids.length) return [];
+    if (ids.length > MAX_IN_LOOKUPS) {
+      const set = new Set(ids.map(key));
+      return (await this.select(rel.join!.table, [], [], SYSTEM_CONTEXT)).filter(r => set.has(key(r[column])));
+    }
+    const out: RawRow[] = [];
+    for (const id of ids) out.push(...(await this.select(rel.join!.table, [{ column, operator: '=', value: '?' }], [id], SYSTEM_CONTEXT)));
+    return out;
+  }
+
+  async link(rel: RelationMeta, selfId: unknown, otherId: unknown): Promise<void> {
+    const values = { [rel.join!.self]: selfId, [rel.join!.other]: otherId } as Record<'a' | 'b', unknown>;
+    const id = JSON.stringify([values.a, values.b]);
+    if ((await this.select(rel.join!.table, [{ column: 'id', operator: '=', value: '?' }], [id], SYSTEM_CONTEXT)).length) return;
+    await this.host.executor.execute({ type: 'INSERT', tableName: rel.join!.table, columns: ['id', 'a', 'b'], values: [['?', '?', '?']] } as ASTStatement, [id, values.a, values.b], SYSTEM_CONTEXT);
+  }
+
+  async unlink(rel: RelationMeta, selfId: unknown, otherId: unknown): Promise<void> {
+    const values = { [rel.join!.self]: selfId, [rel.join!.other]: otherId } as Record<'a' | 'b', unknown>;
+    await this.deleteRow(rel.join!.table, 'id', JSON.stringify([values.a, values.b]), SYSTEM_CONTEXT);
+  }
+
+  // ---------- Shaping results (select / include) ----------
+
+  async shape(meta: ModelMeta, rows: RawRow[], args: { select?: Record<string, any>; include?: Record<string, any> }, ctx: Ctx): Promise<any[]> {
+    const { select, include } = args;
+    if (select && include) throw new OrmError('VALIDATION', 'Use select or include, not both');
+    const out = rows.map(row => {
+      const obj: Record<string, unknown> = {};
+      for (const f of meta.fields.values()) if (!select || select[f.name]) obj[f.name] = fromStorage(f, row[f.name]);
+      for (const fk of meta.fks.keys()) if (!select || select[fk]) obj[fk] = fromStorage(undefined, row[fk]);
+      return obj;
+    });
+    const spec = select ?? include;
+    if (!spec) return out;
+    for (const [name, value] of Object.entries(spec)) {
+      if (!value) continue;
+      if (name === '_count') {
+        await this.addCounts(meta, rows, out, value, ctx);
+        continue;
+      }
+      const rel = meta.relations.get(name);
+      if (!rel) {
+        if (select && (meta.fields.has(name) || meta.fks.has(name))) continue;
+        throw new OrmError('VALIDATION', `Unknown relation "${name}" on ${meta.name}`);
+      }
+      const nested = value === true ? {} : (value as Record<string, any>);
+      const related = await this.loadRelation(meta, rel, rows, nested, ctx);
+      const target = this.model(rel.target);
+      // Shape every related record once, then hand them out
+      const all = new Map<string, RawRow>();
+      for (const list of related.values()) for (const r of list) all.set(key(r[target.pk]), r);
+      const shapedRows = await this.shape(target, [...all.values()], nested, ctx);
+      const byPk = new Map([...all.keys()].map((k, i) => [k, shapedRows[i]]));
+      rows.forEach((row, i) => {
+        const list = (related.get(key(row[meta.pk])) ?? []).map(r => byPk.get(key(r[target.pk])));
+        out[i][name] = rel.kind === 'hasMany' || rel.kind === 'manyToMany' ? list : list[0] ?? null;
+      });
+    }
+    return out;
+  }
+
+  /** Related records per parent primary key */
+  private async loadRelation(meta: ModelMeta, rel: RelationMeta, rows: RawRow[], args: Record<string, any>, ctx: Ctx): Promise<Map<string, RawRow[]>> {
+    const target = this.model(rel.target);
+    const result = new Map<string, RawRow[]>();
+    const parentIds = rows.map(r => r[meta.pk]);
+    if (rel.kind === 'belongsTo') {
+      const fks = [...new Set(rows.map(r => r[rel.fk!]).filter(v => v !== null && v !== undefined))];
+      const targets = new Map((await this.queryRows(target, { [target.pk]: { in: fks } }, ctx)).map(t => [key(t[target.pk]), t]));
+      for (const row of rows) {
+        const t = targets.get(key(row[rel.fk!]));
+        result.set(key(row[meta.pk]), t ? [t] : []);
+      }
+      return result;
+    }
+    let pairs: { parent: string; row: RawRow }[];
+    if (rel.join) {
+      const links = await this.linksFor(rel, 'self', parentIds);
+      const targetIds = [...new Set(links.map(l => l[rel.join!.other]))];
+      const targets = new Map((await this.queryRows(target, { AND: [{ [target.pk]: { in: targetIds } }, args.where ?? {}] }, ctx)).map(t => [key(t[target.pk]), t]));
+      pairs = links.filter(l => targets.has(key(l[rel.join!.other]))).map(l => ({ parent: key(l[rel.join!.self]), row: targets.get(key(l[rel.join!.other]))! }));
+    } else {
+      const children = await this.queryRows(target, { AND: [{ [rel.fk!]: { in: parentIds } }, args.where ?? {}] }, ctx);
+      pairs = children.map(c => ({ parent: key(c[rel.fk!]), row: c }));
+    }
+    for (const { parent, row } of pairs) {
+      const list = result.get(parent);
+      if (list) list.push(row);
+      else result.set(parent, [row]);
+    }
+    if (rel.kind === 'hasMany' || rel.kind === 'manyToMany') {
+      const orderBy = normalizeOrderBy(args.orderBy);
+      for (const [parent, list] of result) result.set(parent, paginate(target, list, { ...args, orderBy }, false));
+    }
+    return result;
+  }
+
+  private async addCounts(meta: ModelMeta, rows: RawRow[], out: Record<string, unknown>[], spec: unknown, ctx: Ctx): Promise<void> {
+    const wanted = spec === true
+      ? [...meta.relations.values()].filter(r => r.kind === 'hasMany' || r.kind === 'manyToMany').map(r => r.name)
+      : Object.entries((spec as { select?: Record<string, boolean> }).select ?? {}).filter(([, v]) => v).map(([k]) => k);
+    const counts = rows.map(() => ({} as Record<string, number>));
+    for (const name of wanted) {
+      const rel = meta.relations.get(name);
+      if (!rel || (rel.kind !== 'hasMany' && rel.kind !== 'manyToMany')) throw new OrmError('VALIDATION', `_count: "${name}" is not a list relation of ${meta.name}`);
+      const related = await this.loadRelation(meta, rel, rows, {}, ctx);
+      rows.forEach((row, i) => (counts[i][name] = related.get(key(row[meta.pk]))?.length ?? 0));
+    }
+    out.forEach((o, i) => (o._count = counts[i]));
+  }
+
+  // ---------- Writes ----------
+
+  async createRecord(meta: ModelMeta, data: Record<string, any>, ctx: Ctx): Promise<unknown> {
+    if (!isPlainObject(data)) throw new OrmError('VALIDATION', `${meta.name}: data must be an object`);
+    for (const k of Object.keys(data)) {
+      if (!meta.fields.has(k) && !meta.relations.has(k) && !meta.fks.has(k)) throw new OrmError('VALIDATION', `Unknown field "${k}" for ${meta.name}`);
+    }
+    const row: RawRow = {};
+    const files: [FieldMeta, unknown][] = [];
+    for (const f of meta.fields.values()) {
+      const value = data[f.name];
+      if (f.kind === 'file') {
+        if (value !== undefined && value !== null) files.push([f, value]);
+        else if (!f.optional) throw new OrmError('VALIDATION', `Missing required file ${meta.name}.${f.name}`);
+        continue;
+      }
+      if (value !== undefined && !f.updatedAt) row[f.name] = toStorage(meta.name, f, value);
+      else if (f.kind === 'id') continue;
+      else if (f.hasDefault) row[f.name] = this.defaultValue(meta, f);
+      else if (f.optional) row[f.name] = null;
+      else throw new OrmError('VALIDATION', `Missing required field ${meta.name}.${f.name}`);
+    }
+    for (const rel of meta.fks.values()) {
+      row[rel.fk!] = await this.resolveBelongsTo(meta, rel, data[rel.name], data[rel.fk!], ctx, true);
+    }
+    const pk = await this.insertRow(meta, row, ctx);
+    if (files.length) {
+      const set: Record<string, unknown> = {};
+      for (const [f, input] of files) set[f.name] = await this.uploadFile(meta, f, pk, input);
+      await this.updateRow(meta, pk, set, SYSTEM_CONTEXT);
+    }
+    for (const rel of meta.relations.values()) {
+      if (rel.kind !== 'belongsTo' && data[rel.name] !== undefined) await this.writeToMany(meta, rel, pk, data[rel.name], ctx, true);
+    }
+    return pk;
+  }
+
+  /** The foreign key a belongsTo gets from { connect | create | connectOrCreate } or a direct id */
+  private async resolveBelongsTo(meta: ModelMeta, rel: RelationMeta, nested: any, direct: unknown, ctx: Ctx, creating: boolean): Promise<unknown> {
+    const target = this.model(rel.target);
+    if (nested !== undefined) {
+      if (!isPlainObject(nested)) throw new OrmError('VALIDATION', `${meta.name}.${rel.name} needs connect, create or connectOrCreate`);
+      if (nested.connect) {
+        const found = await this.findUniqueRow(target, nested.connect, ctx);
+        if (!found) throw new OrmError('NOT_FOUND', `${meta.name}.${rel.name}: no ${target.name} matches ${JSON.stringify(nested.connect)}`);
+        return found[target.pk];
+      }
+      if (nested.connectOrCreate) {
+        const found = await this.findUniqueRow(target, nested.connectOrCreate.where, ctx);
+        return found ? found[target.pk] : this.createRecord(target, nested.connectOrCreate.create, ctx);
+      }
+      if (nested.create) return this.createRecord(target, nested.create, ctx);
+      if (nested.disconnect && !creating) {
+        if (!rel.optional) throw new OrmError('VALIDATION', `${meta.name}.${rel.name} is required and cannot be disconnected`);
+        return null;
+      }
+      throw new OrmError('VALIDATION', `${meta.name}.${rel.name} needs connect, create or connectOrCreate`);
+    }
+    if (direct !== undefined && direct !== null) {
+      if (!(await this.rawByPk(target, direct))) throw new OrmError('FOREIGN_KEY', `${meta.name}.${rel.fk}: ${target.name} ${JSON.stringify(direct)} does not exist`);
+      return direct;
+    }
+    if (direct === null || creating) {
+      if (!rel.optional) throw new OrmError('VALIDATION', `Missing required relation ${meta.name}.${rel.name} (give ${rel.fk} or ${rel.name}: { connect | create })`);
+      return null;
+    }
+    return undefined;
+  }
+
+  /** Nested writes on hasMany / hasOne / manyToMany */
+  private async writeToMany(meta: ModelMeta, rel: RelationMeta, pk: unknown, ops: any, ctx: Ctx, creating: boolean): Promise<void> {
+    const target = this.model(rel.target);
+    const list = <T>(v: T | T[] | undefined): T[] => (v === undefined ? [] : Array.isArray(v) ? v : [v]);
+    const find = async (where: any) => {
+      const row = await this.findUniqueRow(target, where, ctx);
+      if (!row) throw new OrmError('NOT_FOUND', `${meta.name}.${rel.name}: no ${target.name} matches ${JSON.stringify(where)}`);
+      return row;
+    };
+    if (!isPlainObject(ops)) throw new OrmError('VALIDATION', `${meta.name}.${rel.name} needs create, connect, ...`);
+    const allowed = creating ? ['create', 'connect', 'connectOrCreate'] : ['create', 'connect', 'connectOrCreate', 'disconnect', 'set', 'delete'];
+    for (const op of Object.keys(ops)) if (!allowed.includes(op)) throw new OrmError('VALIDATION', `${meta.name}.${rel.name}: unsupported operation "${op}"`);
+
+    const attach = async (childPk: unknown) => {
+      if (rel.join) await this.link(rel, pk, childPk);
+      else await this.updateRow(target, childPk, { [rel.fk!]: pk }, ctx);
+    };
+    const detach = async (child: RawRow) => {
+      if (rel.join) return this.unlink(rel, pk, child[target.pk]);
+      if (key(child[rel.fk!]) !== key(pk)) return;
+      const backRel = target.fks.get(rel.fk!)!;
+      if (!backRel.optional) throw new OrmError('VALIDATION', `Cannot disconnect ${target.name} ${child[target.pk]}: ${target.name}.${backRel.name} is required`);
+      await this.updateRow(target, child[target.pk], { [rel.fk!]: null }, ctx);
+    };
+    const current = async () => {
+      if (rel.join) {
+        const ids = (await this.linksFor(rel, 'self', [pk])).map(l => l[rel.join!.other]);
+        return this.queryRows(target, { [target.pk]: { in: ids } }, ctx);
+      }
+      return this.queryRows(target, { [rel.fk!]: pk }, ctx);
+    };
+
+    if (ops.set !== undefined) {
+      const keep = new Map<string, unknown>();
+      for (const w of list(ops.set)) {
+        const child = await find(w);
+        keep.set(key(child[target.pk]), child[target.pk]);
+      }
+      for (const child of await current()) if (!keep.has(key(child[target.pk]))) await detach(child);
+      for (const id of keep.values()) await attach(id);
+    }
+    for (const w of list(ops.disconnect)) await detach(await find(w));
+    for (const w of list(ops.delete)) {
+      const child = await find(w);
+      const linked = rel.join ? (await this.linksFor(rel, 'self', [pk])).some(l => key(l[rel.join!.other]) === key(child[target.pk])) : key(child[rel.fk!]) === key(pk);
+      if (!linked) throw new OrmError('NOT_FOUND', `${target.name} ${child[target.pk]} is not linked to ${meta.name} ${pk}`);
+      await this.deleteRecord(target, child, ctx);
+    }
+    for (const w of list(ops.connect)) await attach((await find(w))[target.pk]);
+    for (const c of list(ops.connectOrCreate as any)) {
+      const found = await this.findUniqueRow(target, c.where, ctx);
+      await attach(found ? found[target.pk] : await this.createChild(target, rel, pk, c.create, ctx));
+    }
+    for (const data of list(ops.create)) {
+      const childPk = await this.createChild(target, rel, pk, data, ctx);
+      if (rel.join) await this.link(rel, pk, childPk);
+    }
+  }
+
+  private createChild(target: ModelMeta, rel: RelationMeta, parentPk: unknown, data: any, ctx: Ctx): Promise<unknown> {
+    if (rel.join) return this.createRecord(target, data, ctx);
+    const backRel = target.fks.get(rel.fk!)!;
+    const { [backRel.name]: _, ...rest } = data ?? {};
+    return this.createRecord(target, { ...rest, [rel.fk!]: parentPk }, ctx);
+  }
+
+  async updateRecord(meta: ModelMeta, row: RawRow, data: Record<string, any>, ctx: Ctx): Promise<void> {
+    if (!isPlainObject(data)) throw new OrmError('VALIDATION', `${meta.name}: data must be an object`);
+    const pk = row[meta.pk];
+    const set: Record<string, unknown> = {};
+    const removedFiles: FileRef[] = [];
+    for (const [k, value] of Object.entries(data)) {
+      if (value === undefined) continue;
+      const f = meta.fields.get(k);
+      if (f) {
+        if (k === meta.pk) {
+          if (key(toStorage(meta.name, f, value)) !== key(pk)) throw new OrmError('VALIDATION', `${meta.name}.${k} is the primary key and cannot change`);
+          continue;
+        }
+        if (f.kind === 'file') {
+          if (value === null) {
+            set[k] = toStorage(meta.name, f, null);
+            if (row[k]) removedFiles.push(row[k]);
+          } else {
+            // Same storage key: the upload replaces the old file
+            set[k] = await this.uploadFile(meta, f, pk, value);
+          }
+          continue;
+        }
+        if ((f.kind === 'int' || f.kind === 'float') && isPlainObject(value)) {
+          set[k] = toStorage(meta.name, f, numberOp(meta, f, row[k], value));
+          continue;
+        }
+        set[k] = toStorage(meta.name, f, value);
+        continue;
+      }
+      if (meta.fks.has(k)) {
+        const rel = meta.fks.get(k)!;
+        set[k] = await this.resolveBelongsTo(meta, rel, undefined, value, ctx, false);
+        continue;
+      }
+      const rel = meta.relations.get(k);
+      if (!rel) throw new OrmError('VALIDATION', `Unknown field "${k}" for ${meta.name}`);
+      if (rel.kind === 'belongsTo') {
+        if (isPlainObject(value) && value.delete) {
+          throw new OrmError('VALIDATION', `${meta.name}.${k}: delete the ${rel.target} record directly`);
+        }
+        set[rel.fk!] = await this.resolveBelongsTo(meta, rel, value, undefined, ctx, false);
+      } else if (rel.kind === 'hasOne' && isPlainObject(value) && (value.disconnect === true || value.delete === true)) {
+        const target = this.model(rel.target);
+        const child = (await this.queryRows(target, { [rel.fk!]: pk }, ctx))[0];
+        if (child && value.delete) await this.deleteRecord(target, child, ctx);
+        else if (child) await this.writeToMany(meta, rel, pk, { disconnect: { [target.pk]: child[target.pk] } }, ctx, false);
+      } else {
+        await this.writeToMany(meta, rel, pk, value, ctx, false);
+      }
+    }
+    for (const f of meta.fields.values()) if (f.updatedAt && data[f.name] === undefined) set[f.name] = Date.now();
+    await this.updateRow(meta, pk, set, ctx);
+    for (const ref of removedFiles) await this.host.storage.bucket(ref.bucket).delete(ref.key);
+  }
+
+  /** Delete a record, applying each relation's onDelete rule to the records pointing at it */
+  async deleteRecord(meta: ModelMeta, row: RawRow, ctx: Ctx, seen = new Set<string>()): Promise<void> {
+    const pk = row[meta.pk];
+    const id = `${meta.name}:${key(pk)}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    // Integrity rules see every record, whatever row-level security says
+    for (const { model, rel } of meta.incoming) {
+      const child = this.model(model);
+      const children = (await this.queryRows(child, { [rel.fk!]: pk }, SYSTEM_CONTEXT)).filter(c => !seen.has(`${child.name}:${key(c[child.pk])}`));
+      if (!children.length) continue;
+      if (rel.onDelete === 'restrict') {
+        throw new OrmError('RESTRICT', `Cannot delete ${meta.name} ${JSON.stringify(pk)}: ${children.length} ${child.name} record(s) still point to it through ${child.name}.${rel.name}. Delete them first, or use t.belongsTo('${meta.name}', { onDelete: 'cascade' }) or .optional()`);
+      }
+      for (const c of children) {
+        if (rel.onDelete === 'cascade') await this.deleteRecord(child, c, SYSTEM_CONTEXT, seen);
+        else await this.updateRow(child, c[child.pk], { [rel.fk!]: null }, SYSTEM_CONTEXT);
+      }
+    }
+    for (const m of this.models.values()) {
+      for (const rel of m.relations.values()) {
+        if (!rel.join) continue;
+        if (m.name === meta.name) for (const l of await this.linksFor(rel, 'self', [pk])) await this.deleteRow(rel.join.table, 'id', l.id, SYSTEM_CONTEXT);
+        if (rel.target === meta.name) for (const l of await this.linksFor(rel, 'other', [pk])) await this.deleteRow(rel.join.table, 'id', l.id, SYSTEM_CONTEXT);
+      }
+    }
+    await this.deleteRow(meta.table, meta.pk, pk, ctx);
+    for (const f of meta.fields.values()) {
+      const ref = row[f.name] as FileRef | null;
+      if (f.kind === 'file' && ref) await this.host.storage.bucket(ref.bucket).delete(ref.key);
+    }
+  }
+
+  private async uploadFile(meta: ModelMeta, f: FieldMeta, pk: unknown, input: any): Promise<FileRef> {
+    let data = input;
+    let contentType: string | undefined;
+    if (isPlainObject(input) && 'data' in input) {
+      data = input.data;
+      contentType = input.contentType;
+    }
+    if (!(data instanceof Uint8Array) && typeof data !== 'string' && !(typeof Blob !== 'undefined' && data instanceof Blob)) {
+      throw new OrmError('VALIDATION', `${meta.name}.${f.name} takes a Uint8Array, string, Blob or { data, contentType }`);
+    }
+    const fileKey = `${meta.name}/${String(pk)}/${f.name}`;
+    const info = await this.host.storage.bucket(f.bucket!).upload(fileKey, data, contentType ? { contentType } : {});
+    return { bucket: f.bucket!, key: fileKey, size: info.size, contentType: info.contentType, etag: info.etag };
+  }
+
+  // ---------- Aggregation ----------
+
+  aggregate(meta: ModelMeta, rows: RawRow[], args: Record<string, any>): Record<string, any> {
+    const out: Record<string, any> = {};
+    const numeric = (field: string) => {
+      const f = meta.fields.get(field);
+      if (!f || (f.kind !== 'int' && f.kind !== 'float' && f.kind !== 'id')) throw new OrmError('VALIDATION', `${meta.name}.${field} is not a number field`);
+      return rows.map(r => r[field]).filter((v): v is number => typeof v === 'number');
+    };
+    if (args._count === true) out._count = rows.length;
+    else if (args._count) {
+      out._count = {};
+      for (const field of Object.keys(args._count)) out._count[field] = field === '_all' ? rows.length : rows.filter(r => r[field] !== null && r[field] !== undefined).length;
+    }
+    if (args._sum) {
+      out._sum = {};
+      for (const field of Object.keys(args._sum)) {
+        const values = numeric(field);
+        out._sum[field] = values.length ? values.reduce((a, b) => a + b, 0) : null;
+      }
+    }
+    if (args._avg) {
+      out._avg = {};
+      for (const field of Object.keys(args._avg)) {
+        const values = numeric(field);
+        out._avg[field] = values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
+      }
+    }
+    for (const op of ['_min', '_max'] as const) {
+      if (!args[op]) continue;
+      out[op] = {};
+      for (const field of Object.keys(args[op])) {
+        const values = rows.map(r => r[field]).filter(v => v !== null && v !== undefined);
+        const best = values.reduce((acc, v) => (acc === undefined || (op === '_min' ? compareRaw(v, acc) < 0 : compareRaw(v, acc) > 0) ? v : acc), undefined as unknown);
+        out[op][field] = best === undefined ? null : fromStorage(meta.fields.get(field), best);
+      }
+    }
+    return out;
+  }
+}
+
+function key(v: unknown): string {
+  return typeof v === 'string' ? 's' + v : 'n' + String(v);
+}
+
+function toOneFilter(cond: any): { is?: any; isNot?: any } {
+  if (cond === null) return { is: null };
+  if (isPlainObject(cond) && ('is' in cond || 'isNot' in cond)) return { is: cond.is, isNot: cond.isNot };
+  return { is: cond };
+}
+
+function numberOp(meta: ModelMeta, f: FieldMeta, current: unknown, op: Record<string, number>): number {
+  const base = typeof current === 'number' ? current : 0;
+  if (op.set !== undefined) return op.set;
+  if (op.increment !== undefined) return base + op.increment;
+  if (op.decrement !== undefined) return base - op.decrement;
+  if (op.multiply !== undefined) return base * op.multiply;
+  if (op.divide !== undefined) {
+    const result = base / op.divide;
+    return f.kind === 'int' ? Math.trunc(result) : result;
+  }
+  throw new OrmError('VALIDATION', `${meta.name}.${f.name}: use set, increment, decrement, multiply or divide`);
+}
+
+function normalizeOrderBy(orderBy: unknown): { field: string; dir: 'asc' | 'desc' }[] {
+  if (!orderBy) return [];
+  return (Array.isArray(orderBy) ? orderBy : [orderBy]).flatMap(o =>
+    Object.entries(o as Record<string, string>).map(([field, dir]) => {
+      if (dir !== 'asc' && dir !== 'desc') throw new OrmError('VALIDATION', `orderBy ${field}: use 'asc' or 'desc'`);
+      return { field, dir: dir as 'asc' | 'desc' };
+    })
+  );
+}
+
+/** Sort (stable, by primary key last), then cursor, skip, take and distinct */
+function paginate(meta: ModelMeta, rows: RawRow[], args: Record<string, any>, presorted: boolean): RawRow[] {
+  const orderBy: { field: string; dir: 'asc' | 'desc' }[] = args.orderBy ?? [];
+  let list = rows;
+  if (!presorted || orderBy.length) {
+    list = [...rows].sort((a, b) => {
+      for (const o of orderBy) {
+        const c = compareRaw(a[o.field], b[o.field]);
+        if (c !== 0) return o.dir === 'desc' ? -c : c;
+      }
+      return compareRaw(a[meta.pk], b[meta.pk]);
+    });
+  }
+  if (args.distinct) {
+    const seen = new Set<string>();
+    list = list.filter(r => {
+      const k = JSON.stringify((args.distinct as string[]).map(f => r[f] ?? null));
+      return seen.has(k) ? false : (seen.add(k), true);
+    });
+  }
+  if (args.cursor) {
+    const entries = Object.entries(args.cursor as Record<string, unknown>);
+    const at = list.findIndex(r => entries.every(([k, v]) => deepEqual(r[k], comparable(meta.fields.get(k), v))));
+    list = at < 0 ? [] : list.slice(at);
+  }
+  const skip = args.skip ?? 0;
+  const take = args.take as number | undefined;
+  if (take !== undefined && take < 0) {
+    const end = Math.max(0, list.length - skip);
+    return list.slice(Math.max(0, end + take), end);
+  }
+  return list.slice(skip, take === undefined ? undefined : skip + take);
+}
+
+// ---------- Public client ----------
+
+/** Operations on one model, Prisma-style */
+export class ModelClient<S extends SchemaDef, N extends keyof S & string> {
+  /** @internal */
+  constructor(private engine: OrmEngine, private host: OrmHost, private name: N, private ctx: Ctx) {}
+
+  private get meta(): ModelMeta {
+    return this.engine.model(this.name);
+  }
+
+  private async read<T>(fn: () => Promise<T>): Promise<T> {
+    await this.engine.ready;
+    return fn();
+  }
+
+  private async write<T>(fn: () => Promise<T>): Promise<T> {
+    await this.engine.ready;
+    return this.host.transaction(fn);
+  }
+
+  private async one(pk: unknown, args: { select?: any; include?: any }): Promise<any> {
+    const row = await this.engine.rawByPk(this.meta, pk);
+    if (!row) return null;
+    return (await this.engine.shape(this.meta, [row], args, this.ctx))[0];
+  }
+
+  /** Create a record (with nested creates/connects); returns it */
+  create<A extends { data: CreateData<S, N>; select?: Select<S, N>; include?: Include<S, N> }>(args: A): Promise<Payload<S, N, A>> {
+    return this.write(async () => this.one(await this.engine.createRecord(this.meta, args.data as any, this.ctx), args));
+  }
+
+  /** Create many records at once (all or nothing) */
+  createMany(args: { data: CreateData<S, N>[] }): Promise<{ count: number }> {
+    return this.write(async () => {
+      for (const data of args.data) await this.engine.createRecord(this.meta, data as any, this.ctx);
+      return { count: args.data.length };
+    });
+  }
+
+  findUnique<A extends FindUniqueArgs<S, N>>(args: A): Promise<Payload<S, N, A> | null> {
+    return this.read(async () => {
+      const row = await this.engine.findUniqueRow(this.meta, args.where as any, this.ctx);
+      return row ? (await this.engine.shape(this.meta, [row], args as any, this.ctx))[0] : null;
+    });
+  }
+
+  async findUniqueOrThrow<A extends FindUniqueArgs<S, N>>(args: A): Promise<Payload<S, N, A>> {
+    const found = await this.findUnique(args);
+    if (!found) throw new OrmError('NOT_FOUND', `No ${this.name} found for ${JSON.stringify(args.where)}`);
+    return found;
+  }
+
+  findFirst<A extends FindManyArgs<S, N>>(args?: A): Promise<Payload<S, N, A> | null> {
+    return this.read(async () => (await this.findMany({ ...(args ?? {}), take: args?.take === undefined ? 1 : Math.sign(args.take) || 1 } as A))[0] ?? null);
+  }
+
+  async findFirstOrThrow<A extends FindManyArgs<S, N>>(args?: A): Promise<Payload<S, N, A>> {
+    const found = await this.findFirst(args);
+    if (!found) throw new OrmError('NOT_FOUND', `No ${this.name} found${args?.where ? ` for ${JSON.stringify(args.where)}` : ''}`);
+    return found;
+  }
+
+  findMany<A extends FindManyArgs<S, N>>(args?: A): Promise<Payload<S, N, A>[]> {
+    return this.read(async () => {
+      const rows = await this.engine.findRows(this.meta, (args ?? {}) as any, this.ctx);
+      return this.engine.shape(this.meta, rows, (args ?? {}) as any, this.ctx);
+    });
+  }
+
+  /** Update one record; fails with NOT_FOUND if it does not exist */
+  update<A extends { where: WhereUnique<S, N>; data: UpdateData<S, N>; select?: Select<S, N>; include?: Include<S, N> }>(args: A): Promise<Payload<S, N, A>> {
+    return this.write(async () => {
+      const row = await this.engine.findUniqueRow(this.meta, args.where as any, this.ctx);
+      if (!row) throw new OrmError('NOT_FOUND', `No ${this.name} found for ${JSON.stringify(args.where)}`);
+      await this.engine.updateRecord(this.meta, row, args.data as any, this.ctx);
+      return this.one(row[this.meta.pk], args);
+    });
+  }
+
+  updateMany(args: { where?: Where<S, N>; data: UpdateData<S, N> }): Promise<{ count: number }> {
+    return this.write(async () => {
+      const rows = await this.engine.queryRows(this.meta, args.where as any, this.ctx);
+      for (const row of rows) await this.engine.updateRecord(this.meta, row, args.data as any, this.ctx);
+      return { count: rows.length };
+    });
+  }
+
+  upsert<A extends { where: WhereUnique<S, N>; create: CreateData<S, N>; update: UpdateData<S, N>; select?: Select<S, N>; include?: Include<S, N> }>(args: A): Promise<Payload<S, N, A>> {
+    return this.write(async () => {
+      const row = await this.engine.findUniqueRow(this.meta, args.where as any, this.ctx);
+      if (row) {
+        await this.engine.updateRecord(this.meta, row, args.update as any, this.ctx);
+        return this.one(row[this.meta.pk], args);
+      }
+      return this.one(await this.engine.createRecord(this.meta, args.create as any, this.ctx), args);
+    });
+  }
+
+  /** Delete one record (applying onDelete rules); returns it */
+  delete<A extends FindUniqueArgs<S, N>>(args: A): Promise<Payload<S, N, A>> {
+    return this.write(async () => {
+      const row = await this.engine.findUniqueRow(this.meta, args.where as any, this.ctx);
+      if (!row) throw new OrmError('NOT_FOUND', `No ${this.name} found for ${JSON.stringify(args.where)}`);
+      const result = (await this.engine.shape(this.meta, [row], args as any, this.ctx))[0];
+      await this.engine.deleteRecord(this.meta, row, this.ctx);
+      return result;
+    });
+  }
+
+  deleteMany(args: { where?: Where<S, N> } = {}): Promise<{ count: number }> {
+    return this.write(async () => {
+      const rows = await this.engine.queryRows(this.meta, args.where as any, this.ctx);
+      const seen = new Set<string>();
+      for (const row of rows) await this.engine.deleteRecord(this.meta, row, this.ctx, seen);
+      return { count: rows.length };
+    });
+  }
+
+  count(args: { where?: Where<S, N> } = {}): Promise<number> {
+    return this.read(async () => {
+      if (!args.where) return this.host.executor.countRows(this.meta.table, this.ctx);
+      return (await this.engine.queryRows(this.meta, args.where as any, this.ctx)).length;
+    });
+  }
+
+  aggregate<A extends AggregateArgs<S, N>>(args: A): Promise<AggregateResult<S, N, A>> {
+    return this.read(async () => this.engine.aggregate(this.meta, await this.engine.queryRows(this.meta, args.where as any, this.ctx), args) as any);
+  }
+
+  groupBy<A extends GroupByArgs<S, N>>(args: A): Promise<GroupByResult<S, N, A>[]> {
+    return this.read(async () => {
+      const by = args.by as string[];
+      const groups = new Map<string, RawRow[]>();
+      for (const row of await this.engine.queryRows(this.meta, args.where as any, this.ctx)) {
+        const k = JSON.stringify(by.map(f => row[f] ?? null));
+        const list = groups.get(k);
+        if (list) list.push(row);
+        else groups.set(k, [row]);
+      }
+      const out = [...groups.values()].map(rows => {
+        const result: Record<string, any> = {};
+        for (const f of by) result[f] = fromStorage(this.meta.fields.get(f), rows[0][f]);
+        return Object.assign(result, this.engine.aggregate(this.meta, rows, args));
+      });
+      const orderBy = normalizeOrderBy(args.orderBy);
+      out.sort((a, b) => {
+        for (const o of orderBy) {
+          const c = compareRaw(a[o.field] instanceof Date ? a[o.field].getTime() : a[o.field], b[o.field] instanceof Date ? b[o.field].getTime() : b[o.field]);
+          if (c !== 0) return o.dir === 'desc' ? -c : c;
+        }
+        return 0;
+      });
+      return out as any;
+    });
+  }
+
+  /**
+   * Full-text search over the fields marked .search(), best matches first. A string supports
+   * "phrases", +required, -excluded and prefix*; or pass a search request with the query DSL.
+   */
+  search<A extends { where?: Where<S, N>; take?: number; skip?: number; select?: Select<S, N>; include?: Include<S, N> }>(
+    query: string | SearchRequest,
+    args?: A
+  ): Promise<(Payload<S, N, A> & { _score: number })[]> {
+    return this.read(async () => {
+      const meta = this.meta;
+      if (!meta.searchIndex) throw new OrmError('VALIDATION', `${meta.name} has no searchable fields: add .search() to the fields to search`);
+      const index = this.host.search.index(meta.searchIndex);
+      const request: SearchRequest = typeof query === 'string' ? { query: { simple_query_string: { query } } } : { ...query };
+      const take = args?.take ?? 10;
+      const skip = args?.skip ?? 0;
+      const filtered = !!args?.where || this.host.hasSelectPolicy(meta.table);
+      // With a filter, rank everything first, then filter and page
+      const res = await index.search({ ...request, _source: false, from: filtered ? 0 : skip, size: filtered ? Math.max(await index.count(request.query), 1) : take });
+      const scores = new Map(res.hits.hits.map(h => [h._id, h._score ?? 0]));
+      const ids = res.hits.hits.map(h => (meta.pkKind === 'id' ? Number(h._id) : h._id));
+      const rows = await this.engine.queryRows(meta, { AND: [{ [meta.pk]: { in: ids } }, args?.where ?? {}] }, this.ctx);
+      const byId = new Map(rows.map(r => [String(r[meta.pk]), r]));
+      let ordered = res.hits.hits.map(h => byId.get(h._id)).filter((r): r is RawRow => !!r);
+      if (filtered) ordered = ordered.slice(skip, skip + take);
+      const shaped = await this.engine.shape(meta, ordered, (args ?? {}) as any, this.ctx);
+      return shaped.map((s, i) => Object.assign(s, { _score: scores.get(String(ordered[i][meta.pk])) ?? 0 }));
+    });
+  }
+}
+
+/** Download a file stored in a file field */
+export type OrmFileReader = (ref: FileRef) => Promise<BlobFile | null>;
+
+export type OrmClient<S extends SchemaDef> = {
+  [N in keyof S & string as Uncapitalize<N>]: ModelClient<S, N>;
+} & {
+  /** Resolves once the database matches the schema (queries wait for it automatically) */
+  readonly $ready: Promise<void>;
+  /** Run fn in one transaction: every query inside it is saved together, or not at all */
+  $transaction<T>(fn: (tx: OrmClient<S>) => Promise<T>): Promise<T>;
+  /** A client whose queries run with this row-level security context */
+  $as(context: unknown): OrmClient<S>;
+  /** The content of a file field */
+  $download: OrmFileReader;
+};
+
+/** @internal */
+export function createClient<S extends SchemaDef>(engine: OrmEngine, host: OrmHost, ctx: Ctx): OrmClient<S> {
+  const client: Record<string, unknown> = {};
+  for (const name of engine.models.keys()) client[lower(name)] = new ModelClient<S, any>(engine, host, name, ctx);
+  Object.defineProperties(client, {
+    $ready: { value: engine.ready },
+    $transaction: { value: <T>(fn: (tx: OrmClient<S>) => Promise<T>) => engine.ready.then(() => host.transaction(() => fn(client as OrmClient<S>))) },
+    $as: { value: (context: unknown) => createClient<S>(engine, host, context) },
+    $download: { value: (ref: FileRef) => host.storage.bucket(ref.bucket).download(ref.key) },
+  });
+  return client as OrmClient<S>;
+}

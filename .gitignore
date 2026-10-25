@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.log
+*.wal
+*.db
+.DS_Store
+
+# local databases and scratch
+*.db-*
+*.lock
+*.conns
+*.lock-wait

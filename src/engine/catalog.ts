@@ -1,0 +1,391 @@
+import { ColumnDef } from '../parser/sql.js';
+import { BTree } from '../btree/btree.js';
+import { BufferPoolManager } from '../storage/buffer_pool.js';
+import { DB_MAGIC, DB_VERSION, PageType } from '../storage/constants.js';
+
+export interface TableIndex {
+  name: string;
+  column: string;
+  isUnique: boolean;
+  /** Non-unique entries keep numbers in sort order, so ORDER BY can walk the index */
+  sortable?: boolean;
+  btree: BTree;
+}
+
+export interface TableSchema {
+  name: string;
+  columns: ColumnDef[];
+  primaryKeyCol: string;
+  autoIncrementCol?: string;
+  nextAutoIncId: number;
+  btree: BTree;
+  indexes: Map<string, TableIndex>;
+}
+
+interface PersistedTableMeta {
+  name: string;
+  columns: ColumnDef[];
+  primaryKeyCol: string;
+  autoIncrementCol?: string;
+  nextAutoIncId: number;
+  rootPageId: number;
+  /** Number of rows (absent in files written before row counts were tracked) */
+  rowCount?: number;
+  indexes: {
+    name: string;
+    column: string;
+    isUnique: boolean;
+    rootPageId: number;
+    entryCount?: number;
+    sortable?: boolean;
+  }[];
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function fingerprint(schema: TableSchema): string {
+  let s = `${schema.btree.rootPageId}:${schema.btree.knownCount}:${schema.nextAutoIncId}:${schema.columns.length}`;
+  for (const idx of schema.indexes.values()) s += `|${idx.name}:${idx.btree.rootPageId}:${idx.btree.knownCount}`;
+  return s;
+}
+
+export class Catalog {
+  private bpm: BufferPoolManager;
+  private tables: Map<string, TableSchema> = new Map();
+  private catalogBTree: BTree | null = null;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  // Last JSON written to the catalog per table, to skip redundant rewrites
+  private lastSavedMeta: Map<string, string> = new Map();
+  /** Cheap summary of what changes between commits (roots, counts, ids, columns) */
+  private lastFingerprint: Map<string, string> = new Map();
+
+  constructor(bpm: BufferPoolManager) {
+    this.bpm = bpm;
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    // Share a single in-flight initialization between concurrent callers
+    if (!this.initPromise) {
+      this.initPromise = this.doInit();
+    }
+    return this.initPromise;
+  }
+
+  private async doInit(): Promise<void> {
+    // Check Page 0 for catalog root pointer
+    const page0 = await this.bpm.getPage(0);
+    const view = page0.view;
+
+    let catRootPageId = view.getUint32(12, true);
+
+    if (catRootPageId === 0) {
+      // First time initialization: write DB magic and allocate catalog BTree
+      page0.type = PageType.DB_HEADER;
+      const magicBytes = encoder.encode(DB_MAGIC);
+      page0.buffer.set(magicBytes, 0);
+      view.setUint32(8, DB_VERSION, true);
+
+      // Create Catalog BTree
+      const catTree = await BTree.create(this.bpm);
+      catRootPageId = catTree.rootPageId;
+      view.setUint32(12, catRootPageId, true);
+      this.catalogBTree = catTree;
+      page0.isDirty = true;
+      this.bpm.unpinPage(page0.id, true);
+    } else {
+      this.bpm.unpinPage(page0.id);
+      this.catalogBTree = new BTree(this.bpm, catRootPageId);
+      for (const meta of await this.readCatalog()) {
+        this.tables.set(meta.name, this.fromMeta(meta));
+        this.lastSavedMeta.set(meta.name, JSON.stringify(this.buildMeta(this.tables.get(meta.name)!)));
+      }
+    }
+
+    this.initialized = true;
+  }
+
+  private async readCatalog(): Promise<PersistedTableMeta[]> {
+    const out: PersistedTableMeta[] = [];
+    for await (const entry of this.catalogBTree!.scan()) {
+      try {
+        out.push(JSON.parse(decoder.decode(entry.value)));
+      } catch (err) {
+        console.error(`Failed to restore schema for table from catalog:`, err);
+      }
+    }
+    return out;
+  }
+
+  private fromMeta(meta: PersistedTableMeta): TableSchema {
+    const indexes = new Map<string, TableIndex>();
+    for (const idxMeta of meta.indexes || []) {
+      indexes.set(idxMeta.column, {
+        name: idxMeta.name,
+        column: idxMeta.column,
+        isUnique: idxMeta.isUnique,
+        sortable: idxMeta.sortable,
+        btree: new BTree(this.bpm, idxMeta.rootPageId, idxMeta.entryCount ?? null),
+      });
+    }
+    return {
+      name: meta.name,
+      columns: meta.columns,
+      primaryKeyCol: meta.primaryKeyCol,
+      autoIncrementCol: meta.autoIncrementCol,
+      nextAutoIncId: meta.nextAutoIncId || 1,
+      btree: new BTree(this.bpm, meta.rootPageId, meta.rowCount ?? null),
+      indexes,
+    };
+  }
+
+  /**
+   * Re-read every table from the (restored) pages after a transaction rolled back. Existing
+   * TableSchema and BTree objects are updated in place, so references held elsewhere stay valid.
+   */
+  async reload(): Promise<void> {
+    if (!this.initialized) {
+      this.initPromise = null;
+      this.tables.clear();
+      this.lastSavedMeta.clear();
+      return;
+    }
+    const page0 = await this.bpm.getPage(0);
+    const root = page0.view.getUint32(12, true);
+    this.bpm.unpinPage(0);
+    if (root === 0) {
+      // Rolled back the creation of the database itself
+      this.initialized = false;
+      this.initPromise = null;
+      this.catalogBTree = null;
+      this.tables.clear();
+      this.lastSavedMeta.clear();
+      return;
+    }
+    this.catalogBTree = new BTree(this.bpm, root);
+    this.lastFingerprint.clear();
+    const metas = await this.readCatalog();
+    const seen = new Set<string>();
+    for (const meta of metas) {
+      seen.add(meta.name);
+      const fresh = this.fromMeta(meta);
+      const existing = this.tables.get(meta.name);
+      if (existing) {
+        existing.columns = fresh.columns;
+        existing.primaryKeyCol = fresh.primaryKeyCol;
+        existing.autoIncrementCol = fresh.autoIncrementCol;
+        existing.nextAutoIncId = fresh.nextAutoIncId;
+        existing.btree.reset(meta.rootPageId, meta.rowCount ?? null);
+        for (const [column, index] of fresh.indexes) {
+          const old = existing.indexes.get(column);
+          if (old && old.name === index.name) {
+            old.btree.reset(index.btree.rootPageId, index.btree.knownCount);
+            old.sortable = index.sortable;
+          }
+          else existing.indexes.set(column, index);
+        }
+        for (const column of [...existing.indexes.keys()]) {
+          if (!fresh.indexes.has(column)) existing.indexes.delete(column);
+        }
+      } else {
+        this.tables.set(meta.name, fresh);
+      }
+      this.lastSavedMeta.set(meta.name, JSON.stringify(this.buildMeta(this.tables.get(meta.name)!)));
+    }
+    for (const name of [...this.tables.keys()]) {
+      if (!seen.has(name)) {
+        this.tables.delete(name);
+        this.lastSavedMeta.delete(name);
+      }
+    }
+  }
+
+  async createTable(name: string, columns: ColumnDef[]): Promise<TableSchema> {
+    await this.init();
+
+    if (this.tables.has(name)) {
+      throw new Error(`Table "${name}" already exists`);
+    }
+
+    // Determine PK column
+    let pkCol = columns.find(c => c.isPrimaryKey)?.name;
+    let autoIncCol = columns.find(c => c.isAutoIncrement)?.name;
+
+    if (!pkCol) {
+      pkCol = '_id';
+      columns.unshift({
+        name: '_id',
+        type: 'INTEGER',
+        isPrimaryKey: true,
+        isAutoIncrement: true,
+      });
+      autoIncCol = '_id';
+    }
+
+    const btree = await BTree.create(this.bpm);
+    const schema: TableSchema = {
+      name,
+      columns,
+      primaryKeyCol: pkCol,
+      autoIncrementCol: autoIncCol,
+      nextAutoIncId: 1,
+      btree,
+      indexes: new Map(),
+    };
+
+    // Auto-create unique indexes for UNIQUE columns
+    for (const col of columns) {
+      if (col.isUnique && col.name !== pkCol) {
+        const idxBtree = await BTree.create(this.bpm);
+        schema.indexes.set(col.name, {
+          name: `idx_${name}_${col.name}`,
+          column: col.name,
+          isUnique: true,
+          btree: idxBtree,
+        });
+      }
+    }
+
+    this.tables.set(name, schema);
+
+    // Persist schema to Catalog BTree
+    await this.saveTableState(schema);
+
+    return schema;
+  }
+
+  /**
+   * Persist the metadata of a table if it changed since the last save
+   * (root page ids move on B+ Tree root splits, auto-increment counter advances).
+   */
+  async saveTableState(schema: TableSchema): Promise<void> {
+    if (!this.catalogBTree) return;
+    const json = JSON.stringify(this.buildMeta(schema));
+    if (this.lastSavedMeta.get(schema.name) === json) return;
+    await this.writeCatalogEntry(schema.name, json);
+  }
+
+  /**
+   * Persist metadata of every table that changed. Call before flushing pages to disk.
+   */
+  async persistAll(): Promise<void> {
+    for (const schema of this.tables.values()) {
+      // Runs on every commit: only serialize tables whose trees or counters moved
+      const print = fingerprint(schema);
+      if (this.lastFingerprint.get(schema.name) === print) continue;
+      await this.saveTableState(schema);
+      this.lastFingerprint.set(schema.name, print);
+    }
+  }
+
+  private async writeCatalogEntry(name: string, json: string): Promise<void> {
+    if (!this.catalogBTree) return;
+    const rootBefore = this.catalogBTree.rootPageId;
+    await this.catalogBTree.insert(name, encoder.encode(json), true);
+    this.lastSavedMeta.set(name, json);
+    if (this.catalogBTree.rootPageId !== rootBefore) {
+      await this.writeCatalogRootPointer(this.catalogBTree.rootPageId);
+    }
+  }
+
+  private async writeCatalogRootPointer(rootPageId: number): Promise<void> {
+    const page0 = await this.bpm.getPage(0);
+    page0.view.setUint32(12, rootPageId, true);
+    this.bpm.unpinPage(page0.id, true);
+  }
+
+  private buildMeta(schema: TableSchema): PersistedTableMeta {
+    const persistedIndexes: PersistedTableMeta['indexes'] = [];
+    for (const [, idx] of schema.indexes.entries()) {
+      persistedIndexes.push({
+        name: idx.name,
+        column: idx.column,
+        isUnique: idx.isUnique,
+        rootPageId: idx.btree.rootPageId,
+        entryCount: idx.btree.knownCount ?? undefined,
+        sortable: idx.sortable || undefined,
+      });
+    }
+
+    return {
+      name: schema.name,
+      columns: schema.columns,
+      primaryKeyCol: schema.primaryKeyCol,
+      autoIncrementCol: schema.autoIncrementCol,
+      nextAutoIncId: schema.nextAutoIncId,
+      rootPageId: schema.btree.rootPageId,
+      rowCount: schema.btree.knownCount ?? undefined,
+      indexes: persistedIndexes,
+    };
+  }
+
+  /**
+   * Add an index on one column. The caller fills it (see QueryExecutor CREATE INDEX).
+   */
+  async addIndex(tableName: string, indexName: string, column: string, isUnique: boolean): Promise<TableIndex> {
+    const schema = this.tables.get(tableName);
+    if (!schema) throw new Error(`Table "${tableName}" does not exist`);
+    if (!schema.columns.some(c => c.name === column)) {
+      throw new Error(`Column "${column}" does not exist in "${tableName}"`);
+    }
+    if (schema.indexes.has(column)) {
+      throw new Error(`Column "${tableName}.${column}" already has an index (${schema.indexes.get(column)!.name})`);
+    }
+    for (const table of this.tables.values()) {
+      for (const idx of table.indexes.values()) {
+        if (idx.name === indexName) throw new Error(`Index "${indexName}" already exists`);
+      }
+    }
+    const index: TableIndex = { name: indexName, column, isUnique, sortable: true, btree: await BTree.create(this.bpm) };
+    schema.indexes.set(column, index);
+    await this.saveTableState(schema);
+    return index;
+  }
+
+  /** Remove an index that could not be built (e.g. duplicate values for a UNIQUE index) */
+  async removeIndex(tableName: string, column: string): Promise<void> {
+    const schema = this.tables.get(tableName);
+    if (schema?.indexes.delete(column)) await this.saveTableState(schema);
+  }
+
+  /**
+   * Point a table (and its indexes) at fresh, empty B+ Trees. Used to rebuild a damaged
+   * table from entries read out of the old tree; the old pages are not reused.
+   */
+  async resetTableTree(name: string): Promise<TableSchema> {
+    const schema = this.tables.get(name);
+    if (!schema) throw new Error(`Table "${name}" does not exist`);
+    schema.btree = await BTree.create(this.bpm);
+    for (const index of schema.indexes.values()) {
+      index.btree = await BTree.create(this.bpm);
+    }
+    await this.saveTableState(schema);
+    return schema;
+  }
+
+  /** Every table, including internal storage tables */
+  allTables(): TableSchema[] {
+    return [...this.tables.values()];
+  }
+
+  getTable(name: string): TableSchema | undefined {
+    return this.tables.get(name);
+  }
+
+  async dropTable(name: string): Promise<boolean> {
+    await this.init();
+    const deleted = this.tables.delete(name);
+    this.lastSavedMeta.delete(name);
+    this.lastFingerprint.delete(name);
+    if (deleted && this.catalogBTree) {
+      await this.catalogBTree.delete(name);
+    }
+    return deleted;
+  }
+
+  listTables(): string[] {
+    return Array.from(this.tables.keys());
+  }
+}

@@ -1,0 +1,644 @@
+<div align="center">
+
+<img src="assets/logo.svg" alt="LiteDB: the embedded database for TypeScript" width="720">
+
+<p>
+  <b>SQL, a typed ORM, documents, search, vectors, files and row-level security.</b><br>
+  One embedded engine, one file, zero dependencies. Pure TypeScript.
+</p>
+
+<p>
+  <a href="https://www.npmjs.com/package/@bigsur/litedb"><img src="https://img.shields.io/npm/v/@bigsur/litedb?style=flat-square&color=F59E0B&label=npm" alt="npm version"></a>
+  <a href="https://www.npmjs.com/package/@bigsur/litedb"><img src="https://img.shields.io/npm/dm/@bigsur/litedb?style=flat-square&color=0F172A" alt="npm downloads"></a>
+  <img src="https://img.shields.io/badge/dependencies-0-16A34A?style=flat-square" alt="zero dependencies">
+  <img src="https://img.shields.io/badge/types-included-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript types included">
+  <img src="https://img.shields.io/node/v/@bigsur/litedb?style=flat-square&color=339933&logo=node.js&logoColor=white" alt="node version">
+  <img src="https://img.shields.io/npm/l/@bigsur/litedb?style=flat-square&color=64748B" alt="MIT license">
+  <a href="https://badge.socket.dev/npm/package/@bigsur/litedb/0.2.2"><img src="https://badge.socket.dev/npm/package/@bigsur/litedb/0.2.2" alt="Socket badge"></a>
+</p>
+
+<p>
+  <a href="#-quickstart">Quickstart</a> ·
+  <a href="#-typed-orm">ORM</a> ·
+  <a href="#-sql">SQL</a> ·
+  <a href="#-transactions--durability">Transactions</a> ·
+  <a href="#-documents">Documents</a> ·
+  <a href="#-search">Search</a> ·
+  <a href="#-row-level-security">RLS</a> ·
+  <a href="#-object-storage">Storage</a> ·
+  <a href="#-studio">Studio</a> ·
+  <a href="#-benchmarks">Benchmarks</a>
+</p>
+
+</div>
+
+---
+
+LiteDB is an in-process, ACID database engine in the spirit of SQLite, written from scratch in TypeScript: 4KB slotted pages, an LRU buffer pool, on-disk B+ trees, and transactions over a checksummed write-ahead log. On top of that engine sit a SQL layer, a Prisma-style ORM, a MongoDB-style document API, Elasticsearch-style search, blob storage and row-level security, all stored in **one file**.
+
+No `node-gyp`. No native binaries. No server to run. `npm install` and go.
+
+## ✨ Features
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <span style="font-size:34px;line-height:1">🗄️</span><br>
+      <b>SQL engine</b><br>
+      <sub>Tables, indexes, constraints, aggregates, <code>GROUP BY</code>, functions, JSON paths, parameter binding.</sub>
+    </td>
+    <td width="33%" valign="top">
+      <span style="font-size:34px;line-height:1">🧬</span><br>
+      <b>Typed ORM, no codegen</b><br>
+      <sub>A Prisma-style client from a plain TypeScript schema. The database follows the schema automatically.</sub>
+    </td>
+    <td width="33%" valign="top">
+      <span style="font-size:34px;line-height:1">🔁</span><br>
+      <b>Real transactions</b><br>
+      <sub>All-or-nothing writes through a write-ahead log, crash recovery, <code>BEGIN / COMMIT / ROLLBACK</code>.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <span style="font-size:34px;line-height:1">📄</span><br>
+      <b>Document store</b><br>
+      <sub>Schemaless JSON collections with MongoDB-style operators on the same ACID engine.</sub>
+    </td>
+    <td valign="top">
+      <span style="font-size:34px;line-height:1">🔎</span><br>
+      <b>Full-text search</b><br>
+      <sub>Elasticsearch query DSL, BM25, analyzers, highlighting, aggregations, autocomplete.</sub>
+    </td>
+    <td valign="top">
+      <span style="font-size:34px;line-height:1">🧭</span><br>
+      <b>Vectors &amp; geo</b><br>
+      <sub>Exact kNN, hybrid ranking (RRF), geo distance and bounding boxes, custom scoring.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <span style="font-size:34px;line-height:1">🪣</span><br>
+      <b>Object storage</b><br>
+      <sub>Buckets of files of any size, streaming, byte ranges, MD5 checks, and a mountable HTTP API.</sub>
+    </td>
+    <td valign="top">
+      <span style="font-size:34px;line-height:1">🔐</span><br>
+      <b>Row-level security</b><br>
+      <sub>Multi-tenant policies enforced by the query engine, for tables and files alike.</sub>
+    </td>
+    <td valign="top">
+      <span style="font-size:34px;line-height:1">🎛️</span><br>
+      <b>Studio</b><br>
+      <sub>A built-in web console: browse and edit rows, run SQL, try search queries, manage files.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <span style="font-size:34px;line-height:1">👥</span><br>
+      <b>Multi-process safe</b><br>
+      <sub>Several processes can share one file. Writers take turns, and readers see each other's commits.</sub>
+    </td>
+    <td valign="top">
+      <span style="font-size:34px;line-height:1">🪶</span><br>
+      <b>Zero dependencies</b><br>
+      <sub>Pure TypeScript on Node built-ins. Nothing to compile, nothing to download at install time.</sub>
+    </td>
+    <td valign="top">
+      <span style="font-size:34px;line-height:1">⚡</span><br>
+      <b>Fast</b><br>
+      <sub>~120k point lookups/sec on a file-backed database, with every write durable. <a href="#-benchmarks">Numbers →</a></sub>
+    </td>
+  </tr>
+</table>
+
+## 📦 Install
+
+```bash
+npm install @bigsur/litedb      # or: pnpm add @bigsur/litedb · bun add @bigsur/litedb
+```
+
+Requires Node.js **20.15+**. Ships ESM and CommonJS builds with type definitions.
+
+## 🚀 Quickstart
+
+```typescript
+import { LiteDB } from '@bigsur/litedb';
+
+const db = new LiteDB('./app.db'); // or ':memory:'
+
+await db.exec(`
+  CREATE TABLE IF NOT EXISTS clients (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    name  TEXT NOT NULL,
+    email TEXT UNIQUE,
+    plan  TEXT
+  );
+`);
+
+await db.run('INSERT INTO clients (name, email, plan) VALUES (?, ?, ?), (?, ?, ?);', [
+  'Acme Corp', 'ops@acme.io', 'pro',
+  'Beta LLC',  'hi@beta.io',  'free',
+]);
+
+const { rows } = await db.query(
+  "SELECT plan, COUNT(*) AS clients FROM clients WHERE LOWER(name) LIKE ? GROUP BY plan;",
+  ['%acme%']
+);
+// → [{ plan: 'pro', clients: 1 }]
+
+await db.close();
+```
+
+Want to look inside? Run `npx litedb ./app.db` to open it in [Studio](#-studio).
+
+---
+
+## 🧬 Typed ORM
+
+The schema is plain TypeScript, so every query and result is fully typed. When the app starts, the database is brought in line with the schema: tables, new columns (existing rows get the defaults), indexes, many-to-many link tables, storage buckets for file fields and search indexes. **Nothing is ever dropped**, so removing a field keeps its data.
+
+```typescript
+import { LiteDB, t } from '@bigsur/litedb';
+
+const db = new LiteDB('./app.db');
+const orm = db.orm({
+  User: {
+    id: t.id(),                                   // or t.uuid()
+    email: t.string().unique(),
+    name: t.string().optional(),
+    role: t.enum(['admin', 'member']).default('member'),
+    createdAt: t.date().default('now'),
+    avatar: t.file('avatars').optional(),         // stored in blob storage
+    posts: t.hasMany('Post'),
+  },
+  Post: {
+    id: t.id(),
+    title: t.string().search(),                   // full-text searchable
+    body: t.text().search(),
+    published: t.boolean().default(false),
+    meta: t.json<{ views: number }>().optional(),
+    updatedAt: t.date().updatedAt(),
+    author: t.belongsTo('User', { onDelete: 'cascade' }),   // adds authorId
+    tags: t.manyToMany('Tag'),
+  },
+  Tag: { id: t.id(), label: t.string().unique(), posts: t.manyToMany('Post') },
+});
+
+const ada = await orm.user.create({
+  data: {
+    email: 'ada@x.io',
+    name: 'Ada',
+    posts: { create: [{ title: 'Hello', body: 'First post', tags: { connectOrCreate: { where: { label: 'intro' }, create: { label: 'intro' } } } }] },
+  },
+});
+
+const posts = await orm.post.findMany({
+  where: { published: false, author: { email: { endsWith: '@x.io' } }, tags: { some: { label: 'intro' } } },
+  include: { author: true, tags: true },
+  orderBy: { updatedAt: 'desc' },
+  take: 20,
+});
+posts[0].author.email; // string, typed
+
+await orm.post.update({ where: { id: posts[0].id }, data: { published: true, tags: { set: [] } } });
+await orm.post.search('"first post"', { include: { author: true } });     // ranked, with _score
+await orm.user.groupBy({ by: ['role'], _count: { _all: true } });
+await orm.$transaction(async tx => { /* every query in here commits together */ });
+const scoped = orm.$as({ userId: ada.id });                                // row-level security
+```
+
+<details>
+<summary><b>ORM reference</b>: fields, relations, queries, filters</summary>
+
+<br>
+
+| | |
+| :--- | :--- |
+| **Fields** | `t.id`, `t.uuid`, `t.string`, `t.text`, `t.int`, `t.float`, `t.boolean`, `t.date`, `t.json<T>`, `t.enum([...])`, `t.bytes`, `t.file(bucket)`; `.optional()`, `.default(value \| fn \| 'now')`, `.unique()`, `.index()`, `.search()`, `.updatedAt()` |
+| **Relations** | `t.belongsTo` (foreign key `<name>Id`, `onDelete: 'cascade' \| 'setNull' \| 'restrict'`), `t.hasMany`, `t.hasOne`, `t.manyToMany`; use `{ by: 'field' }` when two relations point at the same model |
+| **Queries** | `create`, `createMany`, `findUnique(OrThrow)`, `findFirst(OrThrow)`, `findMany`, `update`, `updateMany`, `upsert`, `delete`, `deleteMany`, `count`, `aggregate`, `groupBy`, `search` |
+| **Filters** | `equals`, `not`, `in`, `notIn`, `lt`/`lte`/`gt`/`gte`, `contains`/`startsWith`/`endsWith` (`mode: 'insensitive'`), `has`; `AND`/`OR`/`NOT`; relations `some`/`every`/`none`/`is`/`isNot` |
+| **Results** | `select` / `include` (nested, with `where`, `orderBy`, `take`, `skip` on lists), `_count`, `orderBy`, `take` / `skip` / `cursor`, `distinct` |
+| **Writes** | nested `create`, `connect`, `connectOrCreate`, `disconnect`, `set`, `delete`; numbers `increment` / `decrement` / `multiply` / `divide` |
+
+Every write is one transaction, including nested writes, cascades, files and search updates. Errors are `OrmError`s with a `code`: `NOT_FOUND`, `UNIQUE`, `VALIDATION`, `FOREIGN_KEY`, `RESTRICT`, `SCHEMA`. File fields return `{ bucket, key, size, contentType, etag }`; read the content with `orm.$download(ref)`.
+
+</details>
+
+---
+
+## 💾 SQL
+
+```typescript
+await db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id      INTEGER PRIMARY KEY,          -- generated when left out
+    name    TEXT NOT NULL,
+    email   TEXT UNIQUE,                  -- gets a unique index automatically
+    team_id INTEGER,
+    profile JSON
+  );
+  CREATE INDEX IF NOT EXISTS idx_users_team ON users (team_id);
+`);
+
+await db.run('INSERT INTO users (name, email, team_id, profile) VALUES (?, ?, ?, ?);',
+  ['Alice', 'alice@example.com', 1, { role: 'admin', age: 30 }]);
+
+await db.query("SELECT id, name FROM users WHERE json_extract(profile, '$.role') = ?;", ['admin']);
+await db.query('SELECT team_id, COUNT(*) AS n, AVG(json_extract(profile, ?)) AS avg_age FROM users GROUP BY team_id ORDER BY n DESC;', ['$.age']);
+await db.query('SELECT * FROM users WHERE UPPER(email) = UPPER(?);', ['ALICE@example.com']);
+await db.run('UPDATE users SET id = 100 WHERE id = 1;');   // primary keys can change; indexes follow
+```
+
+<details>
+<summary><b>Supported SQL</b></summary>
+
+<br>
+
+| | |
+| :--- | :--- |
+| **Statements** | `CREATE TABLE [IF NOT EXISTS]`, `CREATE [UNIQUE] INDEX [IF NOT EXISTS]`, `DROP TABLE [IF EXISTS]`, `INSERT` (multi-row `VALUES`), `SELECT`, `UPDATE`, `DELETE`, `BEGIN` / `COMMIT` / `ROLLBACK` |
+| **Constraints** | `PRIMARY KEY`, `AUTOINCREMENT`, `UNIQUE`, `NOT NULL`. An `INTEGER PRIMARY KEY` left out of an `INSERT` is generated (tables without a primary key get a hidden `_id`) |
+| **SELECT** | `*`, columns, expressions, `AS` aliases, `WHERE … AND …`, `GROUP BY`, `ORDER BY` (column, alias or aggregate) `ASC`/`DESC`, `LIMIT` / `OFFSET` |
+| **Operators** | `=`, `!=` / `<>`, `<`, `<=`, `>`, `>=`, `LIKE` (`%`, `_`, case-insensitive), `IS [NOT] NULL` |
+| **Aggregates** | `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM`, `AVG`, `MIN`, `MAX`, `TOTAL`, `GROUP_CONCAT` |
+| **Functions** | `LOWER`, `UPPER`, `LENGTH`, `TRIM` / `LTRIM` / `RTRIM`, `SUBSTR` / `SUBSTRING`, `REPLACE`, `INSTR`, `ABS`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`, `JSON_EXTRACT`. Usable in `SELECT` and on either side of a `WHERE` comparison |
+| **Parameters** | `?` placeholders anywhere a value goes, including inside function calls |
+
+</details>
+
+<details>
+<summary><b>Indexes and large tables</b>: what stays fast</summary>
+
+<br>
+
+Lookups, updates and deletes by primary key read only the row they need, so they stay fast at any table size. Add an index for other columns you filter or sort on (`UNIQUE` columns get one automatically).
+
+| Fast at any size | Reads the whole table |
+| :--- | :--- |
+| `WHERE id = ?` / `WHERE indexed_col = ?` (SELECT, UPDATE, DELETE) | `WHERE` on a column without an index |
+| `WHERE id > ? AND id < ?` (reads only the range) | `ORDER BY` a non-indexed column (memory stays bounded with `LIMIT`) |
+| `ORDER BY id` or `ORDER BY indexed_col` with `LIMIT` (walks the index, stops early) | `LIKE`, function and `json_extract(...)` filters |
+| `COUNT(*)` of a whole table (stored row count) | `GROUP BY` |
+
+Long scans regularly yield to the event loop, so the rest of your app stays responsive. The page cache defaults to 64 MB (`bufferPoolSize`, in 4KB pages).
+
+> Indexes created before 0.2.0 still work for lookups. To use one for `ORDER BY … LIMIT`, drop it and create it again.
+
+</details>
+
+<details>
+<summary><b>Default database location</b> and <b>reclaiming disk space</b></summary>
+
+<br>
+
+With no path, `new LiteDB()` (and `npx litedb`) stores data in `default.db` inside a per-user folder, created on first use:
+
+| Platform | Folder |
+| :--- | :--- |
+| Windows | `%LOCALAPPDATA%\litedb` |
+| macOS | `~/Library/Application Support/litedb` |
+| Linux, Android (Termux) | `$XDG_DATA_HOME/litedb`, default `~/.local/share/litedb` |
+
+Set `LITEDB_HOME` to use another folder. Explicit paths and `':memory:'` are never affected. `defaultDataDir()` and `defaultDatabasePath()` are exported if your app needs the same location.
+
+Deleted data is reused for new writes, but the file never shrinks by itself. Close the database and compact it:
+
+```bash
+npx litedb compact ./mydata.db
+```
+```typescript
+await LiteDB.compact('./mydata.db'); // → { before, after } in bytes
+```
+
+</details>
+
+---
+
+## 🔒 Transactions & durability
+
+Every write is all-or-nothing. A statement, its index updates, the search indexes that follow the table and any file chunks are committed together. Group several writes with `db.transaction()` (everything inside joins automatically, including the ORM, collections and storage) or with SQL:
+
+```typescript
+await db.transaction(async () => {
+  await db.run('UPDATE accounts SET balance = balance - ? WHERE id = ?', [10, 1]);
+  await db.run('UPDATE accounts SET balance = balance + ? WHERE id = ?', [10, 2]);
+}); // throws → nothing was saved
+
+await db.exec('BEGIN; INSERT INTO t (id) VALUES (1); COMMIT;');
+```
+
+Commits go to a write-ahead log (`<file>.wal`) first and are copied into the database file in the background. A crash or killed process never leaves half a change behind, and the next open replays committed work.
+
+| `synchronous` | Survives | Cost |
+| :--- | :--- | :--- |
+| `'normal'` (default) | the app crashing or being killed | fast |
+| `'full'` | power loss | slower writes |
+| `'off'` | nothing guaranteed | fastest, for rebuildable data |
+
+### Several processes, one file
+
+A web server, a worker and Studio can all open the same database at once:
+
+- **Writers take turns** through a lock file (`<file>.lock`). A lock left by a crashed process is detected and cleared. `busyTimeout` (default `5000` ms) sets how long a write waits before failing.
+- **Readers stay current.** Before each statement, a connection picks up what other processes committed, including new tables. The check is a single 8-byte read when nothing changed.
+- **Reads are consistent.** A query that overlaps another process's commit or checkpoint is re-run, so it never sees half a transaction.
+
+```typescript
+const db = new LiteDB({ path: './app.db', synchronous: 'normal', busyTimeout: 10_000 });
+await db.refresh(); // happens automatically before every statement; call it to update early
+```
+
+---
+
+## 📄 Documents
+
+Schemaless JSON documents with MongoDB-style operators, on the same ACID engine:
+
+```typescript
+const orders = db.collection('orders');
+
+const order = await orders.insert({ customer: 'Alice', total: 149.99, shipping: { city: 'Tokyo', status: 'shipped' } });
+const found = await orders.findById(order._id);          // O(log n)
+const big = await orders.find({ 'shipping.status': 'shipped', total: { $gt: 100 } });   // $gt $lt $in $ne …
+```
+
+---
+
+## 🔎 Search
+
+Search indexes live in the same file. An index can follow a SQL table or a collection (inserts, updates and deletes are picked up in the same transaction), or you can add documents yourself.
+
+```typescript
+const products = await db.search.createIndex('products', {
+  source: { table: 'products' },            // or { collection: 'products' }, or omit and use put()/bulk()
+  analyzer: 'english',                      // stopwords + stemming ("running" matches "run")
+  mappings: {
+    title: { type: 'text', keyword: true }, // full-text, plus exact "title.keyword" for filters/sorting/facets
+    description: 'text',
+    brand: 'keyword',
+    price: 'number',
+    released: 'date',
+    inStock: 'boolean',
+  },
+});
+
+// A plain string searches every text field: "phrases", +required, -excluded, prefix*
+await products.search('wireless "noise cancelling" -earbuds');
+
+// Or the Elasticsearch query DSL
+const res = await products.search({
+  query: {
+    bool: {
+      must: { multi_match: { query: 'headphnoes', fields: ['title^3', 'description'], fuzziness: 'AUTO' } },
+      filter: [{ term: { brand: 'Sonic' } }, { range: { price: { lt: 200 } } }],
+    },
+  },
+  sort: ['_score', { price: 'asc' }],
+  highlight: { fields: ['title', 'description'] },
+  aggs: { brands: { terms: { field: 'brand' } } },
+});
+res.hits.hits[0]._score; res.hits.hits[0].highlight; res.aggregations.brands.buckets;
+
+await products.suggest('title', 'wire');   // autocomplete → [{ text: 'wireless', freq: 42 }, …]
+```
+
+**Vectors and hybrid ranking.** Store embeddings from any model in a `vector` field (cosine, dot_product or l2_norm). Search is exact: an 8-bit copy is scanned to pick candidates, which are then re-scored with the full values.
+
+```typescript
+const docs = await db.search.createIndex('docs', { mappings: { embedding: { type: 'vector', dims: 384 }, text: 'text' } });
+await docs.search({ knn: { field: 'embedding', query_vector: q, k: 10, filter: { term: { lang: 'en' } } } });
+await docs.search({ query: { match: { text: 'rust async' } }, knn: { field: 'embedding', query_vector: q, k: 20 }, rank: { rrf: {} } });
+```
+
+**Defining indexes in code.** `db.search.defineIndex(name, options)` is safe to call on every start. It creates the index, does nothing if it is unchanged, or rebuilds it when the definition changed. `fields` limits what is indexed, and `transform` shapes each row:
+
+```typescript
+await db.search.defineIndex('people', {
+  source: { table: 'people' },
+  transform: row => (row.active ? { name: `${row.first} ${row.last}`, city: row.city } : null),   // null skips the row
+});
+```
+
+<details>
+<summary><b>Search reference</b>: queries, field types, analyzers, aggregations, geo, scoring</summary>
+
+<br>
+
+| | Supported |
+| :--- | :--- |
+| **Queries** | `match` (operator, fuzziness, minimum_should_match), `multi_match` (field^boost, best/most_fields, phrase, bool_prefix), `match_phrase` (slop), `match_phrase_prefix`, `match_bool_prefix`, `simple_query_string`, `term`, `terms`, `range`, `exists`, `prefix`, `wildcard`, `fuzzy`, `ids`, `bool` (must / should / filter / must_not, minimum_should_match), `constant_score`, `match_all`, `knn`, `geo_distance`, `geo_bounding_box`, `function_score`, `script_score` |
+| **Field types** | `text`, `keyword`, `number`, `date`, `boolean`, `vector` (`dims`, `similarity`), `geo_point`; unknown fields are mapped automatically (`dynamic: false` turns this off) |
+| **Analyzers** | `standard` (Unicode words, lowercase, accent-folding, CJK per character), `english`, `whitespace`, `keyword`, or custom `{ tokenizer, filter: ['lowercase', 'asciifolding', 'stop', 'porter_stem', 'possessive'], stopwords }` |
+| **Results** | BM25 relevance, sort by fields/`_score`, `from`/`size`, `_source` filtering, highlighting (fragment size, tags) |
+| **Aggregations** | `terms`, `range`, `histogram`, `date_histogram`, `filter`, `stats`, `avg`, `min`, `max`, `sum`, `value_count`, `cardinality`, nested sub-aggregations |
+
+**Geo.** `geo_point` fields take `{ lat, lon }`, `[lon, lat]`, `"lat,lon"` or a geohash. Use `geo_distance` and `geo_bounding_box` (including boxes across the date line), and sort with `{ _geo_distance: { location: point, order: 'asc', unit: 'km' } }`.
+
+**Custom scoring.** `function_score` with `field_value_factor`, `gauss` / `exp` / `linear` decay (numbers, dates, geo distance), `random_score`, filtered `weight`s, `score_mode`, `boost_mode`, `max_boost` and `min_score`. `script_score` takes a JavaScript function (`doc => doc._score * Math.log(2 + doc.values('likes')[0])`); scripts are never accepted as text.
+
+Index handles from `db.search.index(name)` work right after opening the database. `reindex()` rebuilds an index and `db.search.dropIndex(name)` removes it. An index whose document count no longer matches its table rebuilds itself when the database opens.
+
+</details>
+
+<details>
+<summary><b>Elasticsearch-compatible REST API</b></summary>
+
+<br>
+
+Mount `createSearchHandler(db.search, { basePath: '/es' })` on any Node HTTP server, Express or Connect, and point simple Elasticsearch clients at it. Studio serves it at `/es`.
+
+| Method | Path |
+| :--- | :--- |
+| `PUT` / `DELETE` / `HEAD` / `GET` | `/:index` (mappings and analysis settings; creating and deleting need `allowIndexManagement`) |
+| `GET` | `/:index/_mapping`, `/_cat/indices` |
+| `PUT` / `POST` / `GET` / `DELETE` | `/:index/_doc/:id`, `POST /:index/_doc`, `PUT /:index/_create/:id`, `GET /:index/_source/:id` |
+| `POST` | `/:index/_update/:id` (`doc`, `doc_as_upsert`, `upsert`), `/_bulk`, `/:index/_bulk` (NDJSON) |
+| `GET` / `POST` | `/:index/_search` (query DSL or `?q=`), `/:index/_count`, `POST /:index/_delete_by_query`, `/:index/_refresh` |
+
+</details>
+
+---
+
+## 🔐 Row-level security
+
+Enforce tenant isolation inside the query engine instead of repeating `WHERE tenant_id = …` everywhere:
+
+```typescript
+db.policy('projects', {
+  for: ['SELECT', 'UPDATE', 'DELETE'],
+  using: (ctx, row) => row.tenant_id === ctx.tenantId,
+});
+
+const tenantDb = db.as({ tenantId: 'org_apple' });
+await tenantDb.query('SELECT * FROM projects;');   // only org_apple's rows
+```
+
+---
+
+## 🪣 Object storage
+
+Files of any size, stored in the same database file. Each file keeps its content type, size, MD5 checksum and your own metadata.
+
+```typescript
+await db.storage.createBucket('avatars');
+const avatars = db.storage.bucket('avatars');
+
+await avatars.upload('users/42.png', pngBytes, { contentType: 'image/png', metadata: { owner: 'u42' } });
+const file = await avatars.download('users/42.png');   // { data, contentType, size, etag, metadata, … }
+const page = await avatars.list({ prefix: 'users/', delimiter: '/', limit: 100 });   // { files, folders, nextCursor }
+await avatars.delete('users/42.png');
+```
+
+<details>
+<summary><b>Streaming, access rules and the HTTP API</b></summary>
+
+<br>
+
+**Streaming** keeps memory flat for large files. Uploads accept Node streams, web streams, `Blob`s or async iterables, and downloads can stream a byte range:
+
+```typescript
+import { createReadStream, createWriteStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
+
+await avatars.upload('videos/intro.mp4', createReadStream('./intro.mp4'), { contentType: 'video/mp4' });
+const dl = await avatars.downloadStream('videos/intro.mp4', { start: 0, end: 1_048_575 }); // first 1 MB
+await pipeline(dl!.stream, createWriteStream('./part.mp4'));
+```
+
+A running download keeps reading the version it started with, even if the file is replaced or deleted meanwhile. Whole-file downloads are checked against the stored MD5. Other operations: `stat(key)` (details only), `update(key, { contentType, metadata })` (no re-upload), and the `md5` upload option to reject content that doesn't match.
+
+**Access rules** work like table policies. They filter listings, hide files (download/stat return `null`), and block uploads, updates and deletes:
+
+```typescript
+db.storage.policy({
+  for: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+  using: (ctx, file) => file.metadata.owner === ctx?.userId,
+});
+const mine = db.as({ userId: 'u42' }).storage.bucket('avatars');
+```
+
+**HTTP API.** Mount the storage endpoints in your own server (plain `node:http`, Express or Connect):
+
+```typescript
+import http from 'node:http';
+import { createStorageHandler } from '@bigsur/litedb';
+
+const storage = createStorageHandler(db.storage, {
+  basePath: '/files',
+  context: req => ({ userId: req.headers['x-user-id'] }),   // feeds storage policies
+  maxUploadBytes: 100 * 1024 * 1024,
+});
+http.createServer(storage).listen(3000);
+```
+
+| Method | Path | |
+| :--- | :--- | :--- |
+| `GET` | `/buckets` | List buckets |
+| `POST` / `DELETE` | `/buckets` `{name}` / `/buckets/:bucket?force=true` | Create / delete bucket (with `allowBucketManagement`) |
+| `GET` | `/buckets/:bucket/files?prefix=&delimiter=&limit=&cursor=` | List files and folders |
+| `PUT` | `/buckets/:bucket/files/<key>` | Upload (streamed). Headers: `Content-Type`, `Content-MD5`, `X-Metadata` (JSON) |
+| `GET` / `HEAD` | `/buckets/:bucket/files/<key>` | Download, with `Range`, `ETag` / `If-None-Match`, `?download=1` |
+| `PATCH` | `/buckets/:bucket/files/<key>` `{contentType, metadata}` | Update details |
+| `DELETE` | `/buckets/:bucket/files/<key>` | Delete |
+
+Files are served with `Content-Security-Policy: sandbox`, so uploaded HTML or SVG can't run scripts on your site.
+
+</details>
+
+---
+
+## 💻 Studio
+
+A built-in web console to browse tables, edit cells inline, run SQL, try search queries with highlighted results and facets, and manage storage buckets with drag-and-drop uploads.
+
+```bash
+npx litedb                              # the default database
+npx litedb ./app.db                     # any file
+npx litedb studio ./app.db --port 8080
+```
+
+Or start it with your app:
+
+```typescript
+const db = new LiteDB({ path: './app.db', studio: true });   // http://localhost:5555, or studio: { port: 8080 }
+```
+
+Studio can stay open while your app runs. Tables and rows your app writes show up without a restart.
+
+---
+
+## 📊 Benchmarks
+
+*Node v24, Windows 64-bit, file-backed database with the write-ahead log, every write durable and atomic.*
+
+| Operation | Throughput |
+| :--- | ---: |
+| Point lookup by primary key | ~120,000 queries / sec |
+| Inserts, one transaction each | ~15,000 / sec |
+| Inserts inside one transaction | ~37,000 / sec |
+| ORM `findUnique` by id / by unique field | ~107,000 / ~68,000 per sec |
+| ORM `create` | ~11,000 / sec |
+| Vector kNN, 20,000 × 384 dims, exact | ~55 ms per query |
+
+```bash
+npm run bench
+```
+
+---
+
+## 🧱 Architecture
+
+```
+src/
+├── storage/       pages (4KB slotted), LRU buffer pool, free list, overflow chains, VFS, transactions
+├── wal/           write-ahead log: checksummed page images, crash recovery, cross-process lock
+├── btree/         on-disk B+ trees with linked leaves (tables and indexes)
+├── parser/        zero-dependency SQL lexer and parser
+├── engine/        catalog (schemas, indexes, counters) and query executor (planner, aggregates)
+├── collection/    document store
+├── orm/           schema builders (t.*), typed client, automatic schema sync
+├── search/        analyzers, inverted index + BM25, query DSL, vectors, geo, REST handler
+├── blob/          object storage and its HTTP handler
+├── rls/           row-level security policies
+├── studio/        embedded HTTP server and web UI
+├── cli.ts         `npx litedb`
+└── index.ts       LiteDB facade and public exports
+```
+
+<details>
+<summary><b>Storage format</b></summary>
+
+<br>
+
+| Layer | Details |
+| :--- | :--- |
+| Page 0 | magic `LITEDB01`, version, catalog B+ tree root, free-list head |
+| Pages | 4KB, 16-byte header (type, item count, free pointer, next/prev page), slotted records |
+| Rows | compact binary records; values larger than a page spill into overflow chains |
+| WAL | 16-byte header (magic, checkpoint generation, commit counter) followed by CRC32-checked page records; a transaction counts once its COMMIT record is intact |
+| Checkpoints | committed pages are copied into the database file when the log reaches ~16 MB, on open after a crash, and on close |
+
+</details>
+
+---
+
+## 🧑‍💻 Development
+
+```bash
+npm install
+npm test          # node:test suite (tsx), including multi-process tests
+npm run build     # tsup → dist/ (ESM + CJS + .d.ts)
+npm run bench     # benchmarks
+```
+
+## ⚖️ License
+
+[MIT](https://opensource.org/licenses/MIT)
+
+<div align="center">
+<br>
+<img src="assets/icon.svg" width="40" alt="LiteDB">
+<br>
+<sub>Built from scratch in TypeScript. Zero dependencies.</sub>
+</div>
