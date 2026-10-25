@@ -18,16 +18,16 @@
 </p>
 
 <p>
-  <a href="#-quickstart">Quickstart</a> ·
-  <a href="#-typed-orm">ORM</a> ·
-  <a href="#-sql">SQL</a> ·
-  <a href="#-transactions--durability">Transactions</a> ·
-  <a href="#-documents">Documents</a> ·
-  <a href="#-search">Search</a> ·
-  <a href="#-row-level-security">RLS</a> ·
-  <a href="#-object-storage">Storage</a> ·
-  <a href="#-studio">Studio</a> ·
-  <a href="#-benchmarks">Benchmarks</a>
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#typed-orm">ORM</a> ·
+  <a href="#sql">SQL</a> ·
+  <a href="#transactions--durability">Transactions</a> ·
+  <a href="#documents">Documents</a> ·
+  <a href="#search">Search</a> ·
+  <a href="#row-level-security">RLS</a> ·
+  <a href="#object-storage">Storage</a> ·
+  <a href="#studio">Studio</a> ·
+  <a href="#benchmarks">Benchmarks</a>
 </p>
 
 </div>
@@ -38,80 +38,80 @@ LiteDB is an in-process, ACID database engine in the spirit of SQLite, written f
 
 No `node-gyp`. No native binaries. No server to run. `npm install` and go.
 
-## ✨ Features
+## Features
 
 <table>
   <tr>
     <td width="33%" valign="top">
-      <span style="font-size:34px;line-height:1">🗄️</span><br>
+      <img src="assets/icons/sql.svg" width="34" height="34" alt=""><br>
       <b>SQL engine</b><br>
       <sub>Tables, indexes, constraints, aggregates, <code>GROUP BY</code>, functions, JSON paths, parameter binding.</sub>
     </td>
     <td width="33%" valign="top">
-      <span style="font-size:34px;line-height:1">🧬</span><br>
+      <img src="assets/icons/orm.svg" width="34" height="34" alt=""><br>
       <b>Typed ORM, no codegen</b><br>
       <sub>A Prisma-style client from a plain TypeScript schema. The database follows the schema automatically.</sub>
     </td>
     <td width="33%" valign="top">
-      <span style="font-size:34px;line-height:1">🔁</span><br>
+      <img src="assets/icons/transactions.svg" width="34" height="34" alt=""><br>
       <b>Real transactions</b><br>
       <sub>All-or-nothing writes through a write-ahead log, crash recovery, <code>BEGIN / COMMIT / ROLLBACK</code>.</sub>
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <span style="font-size:34px;line-height:1">📄</span><br>
+      <img src="assets/icons/documents.svg" width="34" height="34" alt=""><br>
       <b>Document store</b><br>
       <sub>Schemaless JSON collections with MongoDB-style operators on the same ACID engine.</sub>
     </td>
     <td valign="top">
-      <span style="font-size:34px;line-height:1">🔎</span><br>
+      <img src="assets/icons/search.svg" width="34" height="34" alt=""><br>
       <b>Full-text search</b><br>
       <sub>Elasticsearch query DSL, BM25, analyzers, highlighting, aggregations, autocomplete.</sub>
     </td>
     <td valign="top">
-      <span style="font-size:34px;line-height:1">🧭</span><br>
+      <img src="assets/icons/vector.svg" width="34" height="34" alt=""><br>
       <b>Vectors &amp; geo</b><br>
       <sub>Exact kNN, hybrid ranking (RRF), geo distance and bounding boxes, custom scoring.</sub>
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <span style="font-size:34px;line-height:1">🪣</span><br>
+      <img src="assets/icons/storage.svg" width="34" height="34" alt=""><br>
       <b>Object storage</b><br>
       <sub>Buckets of files of any size, streaming, byte ranges, MD5 checks, and a mountable HTTP API.</sub>
     </td>
     <td valign="top">
-      <span style="font-size:34px;line-height:1">🔐</span><br>
+      <img src="assets/icons/security.svg" width="34" height="34" alt=""><br>
       <b>Row-level security</b><br>
       <sub>Multi-tenant policies enforced by the query engine, for tables and files alike.</sub>
     </td>
     <td valign="top">
-      <span style="font-size:34px;line-height:1">🎛️</span><br>
+      <img src="assets/icons/studio.svg" width="34" height="34" alt=""><br>
       <b>Studio</b><br>
       <sub>A built-in web console: browse and edit rows, run SQL, try search queries, manage files.</sub>
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <span style="font-size:34px;line-height:1">👥</span><br>
+      <img src="assets/icons/processes.svg" width="34" height="34" alt=""><br>
       <b>Multi-process safe</b><br>
       <sub>Several processes can share one file. Writers take turns, and readers see each other's commits.</sub>
     </td>
     <td valign="top">
-      <span style="font-size:34px;line-height:1">🪶</span><br>
+      <img src="assets/icons/zero.svg" width="34" height="34" alt=""><br>
       <b>Zero dependencies</b><br>
       <sub>Pure TypeScript on Node built-ins. Nothing to compile, nothing to download at install time.</sub>
     </td>
     <td valign="top">
-      <span style="font-size:34px;line-height:1">⚡</span><br>
+      <img src="assets/icons/speed.svg" width="34" height="34" alt=""><br>
       <b>Fast</b><br>
-      <sub>~120k point lookups/sec on a file-backed database, with every write durable. <a href="#-benchmarks">Numbers →</a></sub>
+      <sub>~120k point lookups/sec on a file-backed database, with every write durable. <a href="#benchmarks">Numbers →</a></sub>
     </td>
   </tr>
 </table>
 
-## 📦 Install
+## Install
 
 ```bash
 npm install @bigsur/litedb      # or: pnpm add @bigsur/litedb · bun add @bigsur/litedb
@@ -119,7 +119,7 @@ npm install @bigsur/litedb      # or: pnpm add @bigsur/litedb · bun add @bigsur
 
 Requires Node.js **20.15+**. Ships ESM and CommonJS builds with type definitions.
 
-## 🚀 Quickstart
+## Quickstart
 
 ```typescript
 import { LiteDB } from '@bigsur/litedb';
@@ -149,11 +149,11 @@ const { rows } = await db.query(
 await db.close();
 ```
 
-Want to look inside? Run `npx litedb ./app.db` to open it in [Studio](#-studio).
+Want to look inside? Run `npx litedb ./app.db` to open it in [Studio](#studio).
 
 ---
 
-## 🧬 Typed ORM
+## Typed ORM
 
 The schema is plain TypeScript, so every query and result is fully typed. When the app starts, the database is brought in line with the schema: tables, new columns (existing rows get the defaults), indexes, many-to-many link tables, storage buckets for file fields and search indexes. **Nothing is ever dropped**, so removing a field keeps its data.
 
@@ -227,7 +227,7 @@ Every write is one transaction, including nested writes, cascades, files and sea
 
 ---
 
-## 💾 SQL
+## SQL
 
 ```typescript
 await db.exec(`
@@ -315,7 +315,7 @@ await LiteDB.compact('./mydata.db'); // → { before, after } in bytes
 
 ---
 
-## 🔒 Transactions & durability
+## Transactions & durability
 
 Every write is all-or-nothing. A statement, its index updates, the search indexes that follow the table and any file chunks are committed together. Group several writes with `db.transaction()` (everything inside joins automatically, including the ORM, collections and storage) or with SQL:
 
@@ -351,7 +351,7 @@ await db.refresh(); // happens automatically before every statement; call it to 
 
 ---
 
-## 📄 Documents
+## Documents
 
 Schemaless JSON documents with MongoDB-style operators, on the same ACID engine:
 
@@ -365,7 +365,7 @@ const big = await orders.find({ 'shipping.status': 'shipped', total: { $gt: 100 
 
 ---
 
-## 🔎 Search
+## Search
 
 Search indexes live in the same file. An index can follow a SQL table or a collection (inserts, updates and deletes are picked up in the same transaction), or you can add documents yourself.
 
@@ -460,7 +460,7 @@ Mount `createSearchHandler(db.search, { basePath: '/es' })` on any Node HTTP ser
 
 ---
 
-## 🔐 Row-level security
+## Row-level security
 
 Enforce tenant isolation inside the query engine instead of repeating `WHERE tenant_id = …` everywhere:
 
@@ -476,7 +476,7 @@ await tenantDb.query('SELECT * FROM projects;');   // only org_apple's rows
 
 ---
 
-## 🪣 Object storage
+## Object storage
 
 Files of any size, stored in the same database file. Each file keeps its content type, size, MD5 checksum and your own metadata.
 
@@ -548,7 +548,7 @@ Files are served with `Content-Security-Policy: sandbox`, so uploaded HTML or SV
 
 ---
 
-## 💻 Studio
+## Studio
 
 A built-in web console to browse tables, edit cells inline, run SQL, try search queries with highlighted results and facets, and manage storage buckets with drag-and-drop uploads.
 
@@ -568,7 +568,7 @@ Studio can stay open while your app runs. Tables and rows your app writes show u
 
 ---
 
-## 📊 Benchmarks
+## Benchmarks
 
 *Node v24, Windows 64-bit, file-backed database with the write-ahead log, every write durable and atomic.*
 
@@ -587,7 +587,7 @@ npm run bench
 
 ---
 
-## 🧱 Architecture
+## Architecture
 
 ```
 src/
@@ -623,7 +623,7 @@ src/
 
 ---
 
-## 🧑‍💻 Development
+## Development
 
 ```bash
 npm install
@@ -632,7 +632,7 @@ npm run build     # tsup → dist/ (ESM + CJS + .d.ts)
 npm run bench     # benchmarks
 ```
 
-## ⚖️ License
+## License
 
 [MIT](https://opensource.org/licenses/MIT)
 
