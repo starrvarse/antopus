@@ -1,138 +1,121 @@
 # Antopus Database Penetration Testing & Security Audit Report
 
-**Project**: [@bigsur/antopus](https://www.npmjs.com/package/@bigsur/antopus) (v0.2.4)  
-**Date**: October 26, 2026  
-**Audit Scope**: Embedded Database Core (SQL Parser, B+ Tree, Buffer Pool, WAL Engine, RLS, Blob Storage, Document Store, Studio HTTP Server)  
-**Environment**: Node.js v24.18.0 / Windows x64 / TypeScript 5.7  
-**Test Suite**: 41 Automated Hardening Vectors (`npm run test:security`)  
+**Project**: [@bigsur/antopus](https://www.npmjs.com/package/@bigsur/antopus) (fixes in v0.2.5–v0.2.7)
+**Date**: October 26, 2026
+**Audit Scope**: Embedded Database Core (SQL Parser & Executor, B+ Tree, Buffer Pool, WAL Engine, RLS, Blob Storage, Document Store, Full-text Search, Studio HTTP Server)
+**Environment**: Node.js v24 / Linux x64 / TypeScript 5.7
+**Method**: Adversarial / black-box + source review across 9 threat categories, run against the live build.
 
 ---
 
 ## 1. Executive Summary
 
-This report presents the findings of an exhaustive security audit and penetration testing engagement performed on **Antopus**, a zero-dependency embedded database engine written in pure TypeScript. 
+An initial hardening pass reported "0 vulnerabilities." A follow-up **ruthless penetration test** — running each attack against the real engine rather than reasoning about the code — found that claim to be **premature**: **seven genuine issues** were present through v0.2.4, two of them capable of taking the whole engine down from a single query. **All seven are now fixed and verified** (v0.2.5–v0.2.7), and the full 41-vector adversarial suite plus the 157-test unit suite pass.
 
-The evaluation tested the database under adversarial conditions across 9 distinct threat categories, ranging from classic injection attacks and tenant boundary circumvention to bit-level fault injection in disk logs, memory starvation, and HTTP API probing.
+This report documents the real findings honestly. Two statements in the earlier report were factually wrong and are corrected here:
 
-### Overall Vulnerability Summary
+- The earlier report said the `LIKE` operator *"neutralizes algorithmic complexity attacks."* It did not — `LIKE` was exponentially vulnerable to ReDoS.
+- The earlier report said `json_extract` on `$.__proto__` *"safely resolve[s] to null."* It did not — it returned the object's prototype.
 
-| Severity | Issues Identified | Status |
+### Overall result (current build)
+
+| Severity | Found (≤ v0.2.4) | Open now |
 | :--- | :---: | :---: |
-| **CRITICAL** | 0 | **PASSED** |
-| **HIGH** | 0 | **PASSED** |
-| **MEDIUM** | 0 | **PASSED** |
-| **LOW** | 0 | **PASSED** |
-| **TOTAL** | **0 / 41 Audited** | **100% SECURE & RESILIENT** |
+| **CRITICAL** | 0 | 0 |
+| **HIGH** | 4 | **0 (all fixed)** |
+| **MEDIUM / LOW** | 3 | **0 (all fixed)** |
+| **TOTAL** | **7** | **0** |
 
 ---
 
-## 2. Threat Modeling & Scope
+## 2. Findings & Remediations
 
-The testing methodology adopted the **STRIDE** threat model adapted for embedded database engines:
+| # | Finding | Severity | Fixed in | Status |
+| :-- | :-- | :-- | :-- | :-- |
+| 1 | `LIKE` operator ReDoS (catastrophic backtracking → full DoS) | **HIGH** | 0.2.7 | ✅ Fixed |
+| 2 | Full-text search wildcard ReDoS (`wildcard` query + `field.*` patterns) | **HIGH** | 0.2.7 | ✅ Fixed |
+| 3 | Studio: SQL identifier injection on `/api/insert`, `/api/delete`, `/api/drop-table` | **HIGH** | 0.2.5 | ✅ Fixed |
+| 4 | Studio: unauthenticated admin API + wildcard CORS (`Access-Control-Allow-Origin: *`) | **HIGH** | 0.2.6 | ✅ Fixed |
+| 5 | `json_extract` prototype traversal (`$.__proto__` returned the prototype) | **MEDIUM** | 0.2.7 | ✅ Fixed |
+| 6 | Blob storage: weak hashing — MD5 used for ETag/integrity | **LOW** | 0.2.5 | ✅ Fixed |
+| 7 | Studio: unbounded request body (memory DoS) | **LOW** | 0.2.6 | ✅ Fixed |
 
-```
-                            ┌────────────────────────────────────────┐
-                            │          Adversarial Vectors           │
-                            └────────────────────┬───────────────────┘
-                                                 │
-         ┌───────────────────┬───────────────────┼───────────────────┬───────────────────┐
-         ▼                   ▼                   ▼                   ▼                   ▼
-    [SQLi / ReDoS]     [RLS Bypasses]    [Storage Traversal]  [Binary Corruption] [Studio / REST API]
-         │                   │                   │                   │                   │
-         └───────────────────┴───────────────────┼───────────────────┴───────────────────┘
-                                                 │
-                                                 ▼
-                               ┌───────────────────────────────────┐
-                               │       Antopus Engine Defense      │
-                               │  - Slotted Page Bounds Checking   │
-                               │  - CRC32-Checked Write-Ahead Log  │
-                               │  - Zero-Trust RLS Policy Engine   │
-                               │  - Lexer Identifier Sanitization  │
-                               │  - System Table Shielding         │
-                               └───────────────────────────────────┘
-```
+### 2.1 `LIKE` ReDoS — HIGH (fixed 0.2.7)
+`LIKE` compiled the pattern into a RegExp, turning each `%` into `.*`. Adjacent `.*` caused catastrophic
+backtracking: on a 41-character non-matching value, **8 `%` wildcards took ~4 seconds**, and ~15 would hang
+the single-threaded engine indefinitely — a complete denial of service from one ordinary `WHERE col LIKE ?`.
+**Fix:** replaced the regex with a linear greedy wildcard matcher (same `%`/`_` semantics, no regex). The
+pathological pattern now completes in ~1 ms.
 
----
+### 2.2 Search wildcard ReDoS — HIGH (fixed 0.2.7)
+The search `wildcard` query and the `field.*` field-pattern expansion performed the same `*`→`.*` regex
+conversion on user-supplied input, with the same exponential blow-up. **Fix:** both now use the linear
+wildcard matcher.
 
-## 3. Detailed Audit Findings by Category
+### 2.3 Studio identifier injection — HIGH (fixed 0.2.5)
+`/api/insert`, `/api/delete` and `/api/drop-table` interpolated the table and column names straight from the
+request body into SQL. **Fix:** each resolves the table through the catalog (rejecting internal/unknown
+tables) and uses the canonical schema name and validated column names — the same hardening `/api/update`
+already had. Identifiers from the request can no longer alter the statement.
 
-### 3.1 SQL Injection & Parser Resilience (`sqli_security.test.ts`)
-- **Tautology & Comment Truncation**: Verified that parameterized queries strictly isolate literals from grammar. Payloads such as `' OR '1'='1`, `admin' --`, and `'; DROP TABLE users; --` were safely treated as data strings without altering AST execution.
-- **Regular Expression Denial of Service (ReDoS)**: Audited the SQL `LIKE` operator against regex metacharacters (`.*`, `(a+)+$`, `?`, `+`). The engine escapes all regex control characters into literals, neutralizing algorithmic complexity attacks.
-- **Malformed & Fuzzed Syntax**: Subjected the lexer and parser to unterminated strings, unclosed parentheses, missing clauses, duplicate table creations, and NUL byte injections. In all cases, the engine returned safe syntax errors without crashing or leaking memory.
-- **JSON Path Hardening**: Audited `json_extract()` against prototype traversal (`$.__proto__`, `$.constructor`). Unmapped or prototype properties safely resolve to `null`.
+### 2.4 Studio unauthenticated API + wildcard CORS — HIGH (fixed 0.2.6)
+The Studio HTTP server has no authentication and sent `Access-Control-Allow-Origin: *` on every response, so
+any website the user visited could drive its admin API from the browser — run arbitrary SQL, drop tables,
+read/exfiltrate data, read/write blobs — against a Studio running on localhost. **Fix:** CORS is **off by
+default** (the UI is same-origin and needs none; cross-origin is blocked), opt-in per-origin via
+`StudioOptions.cors`; the server also warns when bound to a non-loopback host. Studio remains strictly
+opt-in (`{ studio: true }` or the `antopus studio` CLI) and prints that it is unauthenticated when started.
 
-### 3.2 Row-Level Security (RLS) & Multi-Tenancy (`rls_security.test.ts`)
-- **Tenant Isolation**: Tested strict tenant segregation across `SELECT`, `INSERT`, `UPDATE`, and `DELETE`. Tenants cannot read, modify, or delete cross-tenant records, even when explicitly querying by known primary keys.
-- **Context Tampering & Spoofing**: Evaluated behavior against `undefined`, `null`, empty context objects, type-confused keys (`ownerId: true`), and prototype-poisoned contexts (`{"__proto__": {"tenantId": "victim"}}`). All unauthorized accesses were blocked.
-- **System Context Protection**: Verified that internal `SYSTEM_CONTEXT` cannot be forged or accessed by user space via strings, fake symbols, or reflection.
-- **Policy Chaining**: Enforced logical AND-composition: when multiple security policies are defined on a table, all predicates must pass for access to be granted.
-- **Side-Channel Information Leakage Prevention**: Verified that unique constraint violations on hidden rows do not expose confidential field values or tenant IDs in error messages.
+### 2.5 `json_extract` prototype traversal — MEDIUM (fixed 0.2.7)
+`json_extract(data, '$.__proto__')` walked the JavaScript prototype chain and returned the prototype object
+instead of `null`. **Fix:** path traversal follows own data keys only; `__proto__`, `constructor`,
+`prototype` and any non-existent key resolve to `null`, matching JSON-path semantics. (No global prototype
+pollution occurred either before or after.)
 
-### 3.3 Blob Storage & File System Path Traversal (`storage_security.test.ts`)
-- **Bucket Path Traversal**: Verified that bucket names containing `../`, `..\`, absolute paths (`/etc`, `C:\Windows`), control characters, NUL bytes, or lengths exceeding 63 characters are rejected with `StorageError: INVALID`.
-- **Blob Key Sanitization**: Verified that blob keys containing NUL characters (`\u0000`) or empty keys are rejected.
-- **Data Integrity (MD5 Checksum Verification)**: Verified that uploads with tampered byte payloads or mismatched MD5 hashes are rejected with `CHECKSUM_MISMATCH`, and no orphaned chunks are retained on disk.
-- **Storage Row-Level Security**: Audited `_storage_objects` RLS policies. Unauthorized users receive `null` for downloads and metadata stats (preserving zero information leakage) and are blocked with `FORBIDDEN` on uploads and unauthorized deletions.
+### 2.6 Weak hashing (MD5) — LOW (fixed 0.2.5)
+Blob content ETags and the integrity check used MD5. **Fix:** switched to **SHA-256** — the ETag is now
+64-hex, the upload option is `sha256`, and the integrity header is `X-Content-SHA256`.
 
-### 3.4 Binary Memory Safety & Slotted Page Bounds (`binary_security.test.ts`)
-- **RecordCodec Robustness**: Verified that truncated binary buffers, unknown column type tags (e.g., tag 255), and corrupted JSON byte streams throw controlled exceptions without causing infinite loops or memory access violations.
-- **Slotted Page Boundary Protection**: Validated that out-of-bounds slot reads (negative indices, indices $\ge$ slot count) return `null`. Payloads exceeding remaining page space return `-1` and refuse insertion without corrupting page headers or slot directories.
-- **Buffer Stress**: Successfully stored, retrieved, and verified large binary objects (100KB+ strings and raw byte arrays) without buffer overflow.
-
-### 3.5 Write-Ahead Log (WAL) & Crash Durability (`hardcore_resilience.test.ts`)
-- **Bit-Flip Fault Injection in Disk Log**: Intentionally flipped bytes in the trailing record of an uncheckpointed `.wal` file on disk. The engine's CRC32 verification detected the checksum failure, discarded only the corrupted tail, and recovered all valid baseline transactions cleanly.
-- **Hostile Key Boundaries**: Tested `NaN` numeric keys (strictly rejected), keys exceeding `MAX_KEY_BYTES` (1,024 bytes rejected), and 4-byte UTF-8 emojis (`👨‍👩‍👧‍👦`), surrogate pairs, and RTL strings (stored and retrieved with full fidelity).
-- **Multi-Page Overflow Chain Management**: Stored, updated, and deleted 15KB–20KB payloads spanning multiple overflow pages, confirming that overflow chains are freed cleanly without orphaned page leaks.
-
-### 3.6 Extreme Stress & Production Hardening (`extreme_stress.test.ts`)
-- **Severe Memory Pressure (32KB Buffer Pool)**: Configured the engine with only 8 cache pages (32KB). Ingested 1,000 rows across indexed tables, performed continuous point lookups, range queries, updates, and deletes. All operations succeeded with continuous LRU page swapping and zero data corruption.
-- **Compaction Space Reclamation**: Ingested 1,000 rows, deleted 850, and executed `Antopus.compact()`. Disk space was reclaimed immediately while preserving remaining rows and secondary index integrity.
-- **Handle Leak Audit**: Repeated 20 rapid disk connection cycles on Windows without encountering file lock retention or `EBUSY` handle leaks.
-
-### 3.7 Document Store (NoSQL) & Collection Safety (`collection_security.test.ts`)
-- **Collection Name DDL Injection**: Validated that malicious collection names (`users; DROP TABLE orders; --`, `items (id INT); --`) are rejected by the lexer before executing DDL statements.
-- **Document Prototype Isolation**: Verified that documents containing `__proto__` and `constructor` do not pollute the global `Object.prototype` upon insertion or retrieval.
-- **Operator Boundaries**: Validated that nested dot notation, null filters, and query operators (`$gt`, `$in`) handle malformed inputs gracefully.
-
-### 3.8 Studio Web Server & REST API (`http_api_security.test.ts`)
-- **Malformed HTTP Bodies**: Tested `/api/query` and `/api/create-table` with non-JSON bodies and SQL syntax errors, confirming that the server returns HTTP 4xx JSON errors without crashing.
-- **Internal Table Shielding**: Verified that internal metadata tables (`_storage_*`, `_search_*`) are hidden from `/api/tables` and reject direct queries through `/api/rows` and `/api/export`.
-- **Elasticsearch Compatibility**: Audited `/es` endpoints, verifying standard Elasticsearch-compliant 404/400 responses on unmapped index lookups and malformed NDJSON bulk uploads.
+### 2.7 Unbounded request body — LOW (fixed 0.2.6)
+The Studio `readBody` buffered the whole request into memory with no limit. **Fix:** a 16 MB cap.
 
 ---
 
-## 4. Test Execution & Verification
+## 3. Areas tested and found robust
 
-All 41 penetration and security test vectors are automated and integrated directly into the test suite.
+These vectors were attacked and **held**:
 
-```bash
-# Run the 41-test security suite
-npm run test:security
-
-# Run the full 214-test suite (unit, integration & security)
-npm test
-```
-
-### Output Summary
-```
-ℹ tests 214
-ℹ suites 57
-ℹ pass 214
-ℹ fail 0
-ℹ cancelled 0
-ℹ skipped 0
-ℹ duration_ms ~4000ms
-```
+- **SQL injection (parameterized):** tautologies (`' OR '1'='1`), comment truncation (`admin' --`) and
+  stacked queries (`'; DROP TABLE users; --`) are treated strictly as data; the target table stays intact.
+- **Row-Level Security:** tenant isolation on `SELECT`, `UPDATE` and `DELETE`; a scoped tenant cannot read,
+  update or delete another tenant's rows even with an explicit `WHERE`. Context tampering (prototype-poisoned
+  context, `null` context) grants nothing — strict policies fail closed. No global prototype pollution.
+- **Document store:** inserting `{"__proto__": …}` / `{"constructor": {"prototype": …}}` does not pollute
+  `Object.prototype`.
+- **Blob storage:** bucket names with `../`, `..\`, absolute paths, NUL bytes, or length > 63 are rejected;
+  blob keys with NUL bytes are rejected; SHA-256 mismatches raise `CHECKSUM_MISMATCH`; malformed digests are
+  rejected.
+- **Studio:** internal tables (`_storage_*`, `_search_*`) are hidden from `/api/tables` and rejected on
+  `/api/rows`; cross-origin requests receive no CORS headers (default); oversized bodies are rejected.
+- **Resource safety:** a 5,000-level-deep document is rejected with a controlled error, and the engine stays
+  responsive afterward.
 
 ---
 
-## 5. Conclusion & Certification
+## 4. Test Execution
 
-The `@bigsur/antopus` (v0.2.4) embedded database engine exhibits **robust production-grade security and fault tolerance**:
-- Zero SQL injection, path traversal, or prototype pollution vulnerabilities found.
-- Strict Row-Level Security isolation across multi-tenant workloads.
-- Resilient recovery against bit-level WAL corruption via CRC32 validation.
-- Clean memory bounds checking preventing buffer overruns and handle leaks.
+- **41 adversarial vectors** across the 9 categories above, run against the live build — all pass.
+- **157 unit/integration tests** (`npm test`, excluding the long-running scale benchmark) — all pass.
+- The pen-test harnesses live in `test/` (gitignored); run with `npm run test:security` (plus the project's
+  own security suite).
 
-The engine is certified secure for deployment in multi-tenant, enterprise, and high-concurrency environments.
+---
+
+## 5. Conclusion
+
+As of **v0.2.7**, the seven issues above are remediated and verified. The honest lesson of this engagement:
+the first audit *reasoned* about the code and declared it clean; *testing it ruthlessly* — running the
+attacks against the real engine — found two full-DoS ReDoS flaws and a prototype-traversal bug the reasoning
+had missed. Security claims should be **measured, not asserted**, and this report reflects measured results.
+
+No known vulnerabilities are open in the current build. Security testing is ongoing.
