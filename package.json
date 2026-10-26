@@ -67,11 +67,13 @@
   ],
   "author": "BigSur Corp. (Arif Hussain)",
   "license": "SEE LICENSE IN LICENSE",
-  "dependencies": {},
   "devDependencies": {
     "@types/node": "^22.13.0",
     "tsup": "^8.3.6",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"
+  },
+  "overrides": {
+    "esbuild": "0.28.2"
   }
 }
