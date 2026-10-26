@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/types-included-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript types included">
   <img src="https://img.shields.io/node/v/@bigsur/antopus?style=flat-square&color=339933&logo=node.js&logoColor=white" alt="node version">
   <img src="https://img.shields.io/badge/license-BigSur%20Corp.-64748B?style=flat-square" alt="Antopus Software License">
-  <a href="https://badge.socket.dev/npm/package/@bigsur/antopus/0.2.5"><img src="https://badge.socket.dev/npm/package/@bigsur/antopus/0.2.5" alt="Socket badge"></a>
+  <a href="https://badge.socket.dev/npm/package/@bigsur/antopus/0.2.6"><img src="https://badge.socket.dev/npm/package/@bigsur/antopus/0.2.6" alt="Socket badge"></a>
 </p>
 
 <p>

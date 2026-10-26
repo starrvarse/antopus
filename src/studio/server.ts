@@ -24,6 +24,13 @@ export interface StudioOptions {
   port?: number;
   host?: string;
   open?: boolean;
+  /**
+   * Cross-origin access to the Studio API. Off by default: the Studio UI is served from the same
+   * origin and needs no CORS, and leaving CORS off stops other websites you visit from reaching
+   * this unauthenticated admin API through your browser. Pass an allowed origin (or a list) to let
+   * specific sites call it, or `true` to allow any origin — only do that behind your own auth.
+   */
+  cors?: boolean | string | string[];
 }
 
 /**
@@ -78,23 +85,40 @@ export class StudioServer {
   private searchHandler: SearchHandler;
   public port: number;
   public host: string;
+  private cors?: boolean | string | string[];
 
   constructor(db: Antopus, options?: StudioOptions) {
     this.db = db;
     this.port = options?.port ?? 5555;
     this.host = options?.host ?? 'localhost';
+    this.cors = options?.cors;
     this.storageHandler = createStorageHandler(db.storage, { basePath: '/api/storage', allowBucketManagement: true });
     this.searchHandler = createSearchHandler(db.search, { basePath: '/es', allowIndexManagement: true });
+  }
+
+  /** The Access-Control-Allow-Origin value for a request, or null to send no CORS headers. */
+  private corsOrigin(origin?: string): string | null {
+    const c = this.cors;
+    if (!c) return null;                       // default: no CORS — same-origin UI only
+    if (c === true) return origin ?? '*';       // any origin (opt-in; pair with your own auth)
+    const list = Array.isArray(c) ? c : [c];
+    return origin && list.includes(origin) ? origin : null;
   }
 
   async start(): Promise<string> {
     return new Promise((resolve, reject) => {
       this.server = http.createServer(async (req, res) => {
-        // Enable CORS
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Content-SHA256, X-Metadata, Range, If-None-Match, If-Range');
-        res.setHeader('Access-Control-Expose-Headers', 'ETag, Content-Range, Content-Length, X-Metadata');
+        // CORS is OFF by default: the Studio UI is same-origin and needs none, and leaving it off
+        // stops other websites from reaching this unauthenticated admin API through the browser.
+        // Opt in with the `cors` option only when a trusted site must call the API.
+        const allowOrigin = this.corsOrigin(req.headers.origin);
+        if (allowOrigin) {
+          res.setHeader('Access-Control-Allow-Origin', allowOrigin);
+          res.setHeader('Vary', 'Origin');
+          res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Content-SHA256, X-Metadata, Range, If-None-Match, If-Range');
+          res.setHeader('Access-Control-Expose-Headers', 'ETag, Content-Range, Content-Length, X-Metadata');
+        }
 
         if (req.method === 'OPTIONS') {
           res.writeHead(204);
@@ -395,6 +419,15 @@ export class StudioServer {
         // Port 0 picks a free port; report the real one
         const address = this.server?.address();
         if (address && typeof address === 'object') this.port = address.port;
+        // The Studio API is unauthenticated. Warn loudly if it is reachable beyond this machine.
+        const loopback = /^(localhost|127(\.\d+){3}|::1|\[::1\]|::ffff:127(\.\d+){3})$/i.test(this.host);
+        if (!loopback) {
+          console.warn(
+            `[antopus] Studio is listening on ${this.host}:${this.port} with NO authentication — ` +
+            `anyone who can reach it has full read/write access to the database. ` +
+            `Keep it on localhost, or put your own authentication/proxy in front of it.`
+          );
+        }
         const url = `http://${this.host}:${this.port}`;
         resolve(url);
       });
@@ -426,10 +459,19 @@ export class StudioServer {
     return false;
   }
 
-  private readBody(req: http.IncomingMessage): Promise<string> {
+  private readBody(req: http.IncomingMessage, maxBytes = 16 * 1024 * 1024): Promise<string> {
     return new Promise((resolve, reject) => {
       let data = '';
-      req.on('data', chunk => data += chunk);
+      let size = 0;
+      req.on('data', chunk => {
+        size += chunk.length;
+        if (size > maxBytes) {
+          req.destroy();
+          reject(new Error(`Request body exceeds the ${maxBytes}-byte limit`));
+          return;
+        }
+        data += chunk;
+      });
       req.on('end', () => resolve(data));
       req.on('error', reject);
     });
