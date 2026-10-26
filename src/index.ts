@@ -20,7 +20,7 @@ import { SearchEngine } from './search/engine.js';
 export interface AntopusOptions {
   /** File path or ':memory:'. Defaults to default.db in the per-user data folder (see defaultDataDir). */
   path?: string;
-  studio?: boolean | StudioOptions; // Auto-spawn Studio Console UI
+  studio?: boolean | StudioOptions; // Opt-in: run the Studio admin console (off by default). Unauthenticated local tool — see StudioOptions.
   bufferPoolSize?: number; // Number of 4KB pages in memory cache (default 16384 = 64MB)
   /**
    * How hard commits push data to the disk (see SyncMode). 'normal' (default) survives the app
@@ -128,7 +128,8 @@ export class Antopus {
       this.initPromise.then(() => {
         this.studioServer?.start().then(url => {
           console.log(`\n⚡ Antopus Studio is running at: ${url}`);
-          console.log(`📁 Database: ${this.path} (Zero dependencies, RLS enabled)\n`);
+          console.log(`📁 Database: ${this.path}`);
+          console.log(`🔓 You enabled this console (studio: true). It has no authentication — keep it on this machine, or put your own auth in front of it.\n`);
         });
       });
     }
