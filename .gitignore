@@ -1,12 +1,47 @@
+# Dependencies
 node_modules/
-dist/
-*.log
-*.wal
-*.db
-.DS_Store
 
-# local databases and scratch
+# Build artifacts
+dist/
+*.tsbuildinfo
+
+# Database files, WAL, locks, and compaction leftovers
+*.db
 *.db-*
+*.db.*
+*.wal
 *.lock
 *.conns
 *.lock-wait
+*.compact
+*.compact.*
+*.old
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Environment and secrets
+.env
+.env.local
+.env.*.local
+
+# Testing, coverage & temporary scratch
+coverage/
+.nyc_output/
+*.tmp
+scratch/
+test/
+
+# Editor and OS metadata
+.DS_Store
+Thumbs.db
+ehthumbs.db
+[Dd]esktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo

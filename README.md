@@ -27,7 +27,8 @@
   <a href="#row-level-security">RLS</a> ·
   <a href="#object-storage">Storage</a> ·
   <a href="#studio">Studio</a> ·
-  <a href="#benchmarks">Benchmarks</a>
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#security--penetration-testing">Security</a>
 </p>
 
 </div>
@@ -601,6 +602,36 @@ A stress test on a 4-core Linux box (ext4 SSD, durable WAL): **100,000 users →
 Written by **four concurrent processes**, the counts came out exact with no data loss or corruption — and the wall-clock matched a single process (742 s vs 754 s), because writers take turns through the lock. Concurrency here buys **safety under contention, not write speed**.
 
 What the numbers teach: indexed and point reads stay in the low milliseconds at a million rows, while anything that must scan or rank the whole table — a non-selective search, a `GROUP BY`, an un-indexed sort over hundreds of thousands of rows — costs seconds. Index the columns you filter or sort on, and keep search terms selective.
+
+---
+
+## Security & Penetration Testing
+
+Antopus undergoes automated security, penetration, and stress testing. A dedicated 41-vector security test suite covers the STRIDE threat model across the engine core:
+
+| Threat Category | Audited Vector | Security Guarantee |
+| :--- | :--- | :--- |
+| **SQL Injection (SQLi)** | Parameter bindings, grammar escapes, quote boundaries | Literals never execute as SQL grammar; strict AST isolation |
+| **ReDoS & LIKE Fuzzing** | Regex metacharacters in `LIKE` (`.*`, `(a+)+$`, `?`) | Metacharacters automatically escaped into literal matches |
+| **Multi-Tenant RLS** | Cross-tenant `SELECT`, `INSERT`, `UPDATE`, `DELETE` | Zero data leakage; unauthorized rows completely omitted |
+| **Context Spoofing** | Prototype tampering (`__proto__`), fake system context | Strict context object validation; `SYSTEM_CONTEXT` is a unique symbol |
+| **Path Traversal** | Bucket names, blob keys (`../`, `\0`, absolute paths) | Directory separators and NUL bytes rejected (`StorageError: INVALID`) |
+| **Storage Integrity** | Tampered uploads, mismatched MD5 hashes | Checksum verification rejects corrupted uploads (`CHECKSUM_MISMATCH`) |
+| **WAL Bit-Flip Injection** | Corrupted disk log records, severed writes | CRC32 validation discards corrupted tail and recovers clean state |
+| **Memory & Slotted Pages** | Truncated byte buffers, negative slot offsets | Out-of-bounds reads return `null`; oversized writes rejected |
+| **Cache Starvation** | 8-page buffer pool (32KB cache) under 1,000-row churn | Continuous LRU page eviction and disk flushing without corruption |
+| **NoSQL Prototype Safety**| Documents containing `__proto__` / `constructor` | Global `Object.prototype` protected from pollution |
+| **HTTP Studio & REST API** | Malformed JSON, unmapped indices, internal table access | `_storage_*` and `_search_*` tables shielded from external inspection |
+
+```bash
+# Run the 41-vector penetration and security test suite
+npm run test:security
+
+# Run the complete test suite (214 tests across 57 suites)
+npm test
+```
+
+For the comprehensive methodology, vulnerability assessments, and verification details, read the **[Penetration Testing & Security Audit Report](PEN_TEST_REPORT.md)**.
 
 ---
 

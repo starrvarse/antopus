@@ -42,7 +42,8 @@
   "scripts": {
     "build": "tsup",
     "dev": "tsup --watch",
-    "test": "tsx --test --test-reporter=spec \"src/**/*.test.ts\"",
+    "test": "tsx --test --test-reporter=spec \"src/**/*.test.ts\" \"test/**/*.test.ts\"",
+    "test:security": "tsx --test --test-reporter=spec \"test/**/*.test.ts\"",
     "bench": "tsx src/benchmarks/benchmark.ts",
     "prepublishOnly": "npm run build"
   },
