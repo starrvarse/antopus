@@ -93,7 +93,7 @@ export class StudioServer {
         // Enable CORS
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Content-MD5, X-Metadata, Range, If-None-Match, If-Range');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Content-SHA256, X-Metadata, Range, If-None-Match, If-Range');
         res.setHeader('Access-Control-Expose-Headers', 'ETag, Content-Range, Content-Length, X-Metadata');
 
         if (req.method === 'OPTIONS') {
@@ -172,11 +172,15 @@ export class StudioServer {
           if (url.pathname === '/api/insert' && req.method === 'POST') {
             const body = await this.readBody(req);
             const { table, data } = JSON.parse(body || '{}');
+            const schema = typeof table === 'string' && !isInternalTable(table) ? await this.db.getTableSchema(table) : undefined;
+            if (!schema) throw new Error(`Table "${table}" does not exist`);
+            const valid = new Set(schema.columns.map(c => c.name));
             const cols = Object.keys(data);
+            for (const c of cols) if (!valid.has(c)) throw new Error(`Column "${c}" does not exist in "${schema.name}"`);
             const placeholders = cols.map(() => '?').join(', ');
             const values = Object.values(data);
 
-            const sql = `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders});`;
+            const sql = `INSERT INTO ${schema.name} (${cols.join(', ')}) VALUES (${placeholders});`;
             const result = await this.db.run(sql, values);
             await this.db.checkpoint();
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -323,7 +327,11 @@ export class StudioServer {
           if (url.pathname === '/api/delete' && req.method === 'POST') {
             const body = await this.readBody(req);
             const { table, pkCol, pkVal } = JSON.parse(body || '{}');
-            const sql = `DELETE FROM ${table} WHERE ${pkCol} = ?;`;
+            const schema = typeof table === 'string' && !isInternalTable(table) ? await this.db.getTableSchema(table) : undefined;
+            if (!schema) throw new Error(`Table "${table}" does not exist`);
+            const pk = schema.primaryKeyCol;
+            if (pkCol !== undefined && pkCol !== pk) throw new Error(`Column "${pkCol}" is not the primary key of "${schema.name}"`);
+            const sql = `DELETE FROM ${schema.name} WHERE ${pk} = ?;`;
             const result = await this.db.run(sql, [pkVal]);
             await this.db.checkpoint();
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -335,7 +343,9 @@ export class StudioServer {
           if (url.pathname === '/api/drop-table' && req.method === 'POST') {
             const body = await this.readBody(req);
             const { table } = JSON.parse(body || '{}');
-            await this.db.exec(`DROP TABLE ${table};`);
+            const schema = typeof table === 'string' && !isInternalTable(table) ? await this.db.getTableSchema(table) : undefined;
+            if (!schema) throw new Error(`Table "${table}" does not exist`);
+            await this.db.exec(`DROP TABLE ${schema.name};`);
             await this.db.checkpoint();
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ success: true }));
@@ -3496,7 +3506,7 @@ export class StudioServer {
         ['Type', file.contentType],
         ['Size', formatBytes(file.size) + ' (' + file.size.toLocaleString() + ' bytes)'],
         ['Uploaded', new Date(file.uploadedAt).toLocaleString()],
-        ['MD5 checksum', file.etag],
+        ['SHA-256 checksum', file.etag],
       ];
       rows.forEach(([label, value]) => {
         const row = document.createElement('div');

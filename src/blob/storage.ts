@@ -33,7 +33,7 @@ export interface BlobInfo {
   key: string;
   contentType: string;
   size: number;
-  /** Hex MD5 of the content */
+  /** Hex SHA-256 of the content */
   etag: string;
   metadata: Record<string, string>;
   uploadedAt: Date;
@@ -65,8 +65,8 @@ export type BlobData = Uint8Array | ArrayBuffer | string | Blob | AsyncIterable<
 export interface UploadOptions {
   contentType?: string;
   metadata?: Record<string, string>;
-  /** Expected hex MD5; the upload is rejected if the content does not match */
-  md5?: string;
+  /** Expected hex SHA-256; the upload is rejected if the content does not match */
+  sha256?: string;
 }
 
 export interface UpdateOptions {
@@ -119,7 +119,7 @@ export const STORAGE_TABLE_PREFIX = '_storage_';
 
 const BUCKET_NAME = /^[A-Za-z0-9._-]{1,63}$/;
 const CONTENT_TYPE = /^[\x20-\x7e]{1,255}$/;
-const MD5_HEX = /^[a-f0-9]{32}$/i;
+const SHA256_HEX = /^[a-f0-9]{64}$/i;
 const DEFAULT_CONTENT_TYPE = 'application/octet-stream';
 const TEXT_CONTENT_TYPE = 'text/plain; charset=utf-8';
 const DEFAULT_LIST_LIMIT = 1000;
@@ -395,8 +395,8 @@ export class StorageEngine {
             : DEFAULT_CONTENT_TYPE)
     );
     const metadata = checkMetadata(options.metadata);
-    if (options.md5 !== undefined && !MD5_HEX.test(options.md5)) {
-      throw new StorageError('INVALID', 'md5 must be 32 hex characters');
+    if (options.sha256 !== undefined && !SHA256_HEX.test(options.sha256)) {
+      throw new StorageError('INVALID', 'sha256 must be 64 hex characters');
     }
 
     // Fail fast before streaming a body into a bucket that does not exist
@@ -411,8 +411,8 @@ export class StorageEngine {
     let committed = false;
     try {
       const written = await this.writeChunks(blobId, data);
-      if (options.md5 && written.etag !== options.md5.toLowerCase()) {
-        throw new StorageError('CHECKSUM_MISMATCH', `Content MD5 ${written.etag} does not match expected ${options.md5}`);
+      if (options.sha256 && written.etag !== options.sha256.toLowerCase()) {
+        throw new StorageError('CHECKSUM_MISMATCH', `Content SHA-256 ${written.etag} does not match expected ${options.sha256}`);
       }
 
       const result = await this.write(async () => {
@@ -662,7 +662,7 @@ export class StorageEngine {
     verifyEtag: string | null
   ): AsyncGenerator<Uint8Array> {
     if (end < start) return;
-    const hash = verifyEtag ? crypto.createHash('md5') : null;
+    const hash = verifyEtag ? crypto.createHash('sha256') : null;
     const chunks = this.table(CHUNKS_TABLE);
     const first = Math.floor(start / chunkSize);
     const last = Math.floor(end / chunkSize);
@@ -688,7 +688,7 @@ export class StorageEngine {
    * freed on failure, or at the next open after a crash.
    */
   private async writeChunks(blobId: string, data: BlobData): Promise<{ size: number; etag: string }> {
-    const hash = crypto.createHash('md5');
+    const hash = crypto.createHash('sha256');
     const buffer = new Uint8Array(CHUNK_SIZE);
     let fill = 0;
     let size = 0;

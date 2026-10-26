@@ -34,13 +34,13 @@ describe('Blob storage over HTTP', () => {
     await db.close();
   });
 
-  test('uploads with content type, metadata and Content-MD5, then downloads', async () => {
+  test('uploads with content type, metadata and X-Content-SHA256, then downloads', async () => {
     const put = await fetch(fileUrl(base, 'media', 'clips/intro video.bin'), {
       method: 'PUT',
       body: data,
       headers: {
         'Content-Type': 'video/mp4',
-        'Content-MD5': crypto.createHash('md5').update(data).digest('base64'),
+        'X-Content-SHA256': crypto.createHash('sha256').update(data).digest('hex'),
         // Header values must be ASCII, so non-ASCII text is \u-escaped inside the JSON
         'X-Metadata': '{"owner":"u1","title":"Caf\\u00e9"}',
       },
@@ -66,11 +66,11 @@ describe('Blob storage over HTTP', () => {
     await attachment.arrayBuffer();
   });
 
-  test('rejects a body that does not match Content-MD5', async () => {
+  test('rejects a body that does not match X-Content-SHA256', async () => {
     const res = await fetch(fileUrl(base, 'media', 'bad.bin'), {
       method: 'PUT',
       body: 'actual body',
-      headers: { 'Content-MD5': crypto.createHash('md5').update('other').digest('base64') },
+      headers: { 'X-Content-SHA256': crypto.createHash('sha256').update('other').digest('hex') },
     });
     assert.strictEqual(res.status, 400);
     assert.strictEqual((await res.json()).code, 'CHECKSUM_MISMATCH');

@@ -41,7 +41,7 @@ type Route =
  *   POST   /buckets {"name"}                 create bucket        (allowBucketManagement)
  *   DELETE /buckets/:bucket[?force=true]     delete bucket        (allowBucketManagement)
  *   GET    /buckets/:bucket/files?prefix&delimiter&cursor&limit
- *   PUT    /buckets/:bucket/files/<key>      upload (streamed; Content-Type, Content-MD5, X-Metadata)
+ *   PUT    /buckets/:bucket/files/<key>      upload (streamed; Content-Type, X-Content-SHA256, X-Metadata)
  *   GET    /buckets/:bucket/files/<key>      download (Range, If-None-Match, ?download=1)
  *   HEAD   /buckets/:bucket/files/<key>
  *   PATCH  /buckets/:bucket/files/<key> {"contentType", "metadata"}
@@ -260,11 +260,11 @@ function uploadOptions(req: IncomingMessage): UploadOptions {
     }
   }
 
-  const md5 = req.headers['content-md5'];
-  if (typeof md5 === 'string') {
-    const bytes = Buffer.from(md5, 'base64');
-    if (bytes.byteLength !== 16) throw new StorageError('INVALID', 'Content-MD5 must be a base64 MD5 digest');
-    options.md5 = bytes.toString('hex');
+  const sha256 = req.headers['x-content-sha256'];
+  if (typeof sha256 === 'string' && sha256.length > 0) {
+    const hex = sha256.trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(hex)) throw new StorageError('INVALID', 'X-Content-SHA256 must be a hex SHA-256 digest');
+    options.sha256 = hex;
   }
   return options;
 }

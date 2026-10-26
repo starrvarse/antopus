@@ -19,7 +19,7 @@ function bytes(len: number, seed: number): Uint8Array {
   return out;
 }
 
-const md5 = (data: Uint8Array | string) => crypto.createHash('md5').update(data).digest('hex');
+const sha256 = (data: Uint8Array | string) => crypto.createHash('sha256').update(data).digest('hex');
 
 async function collect(stream: Readable): Promise<Uint8Array> {
   const parts: Buffer[] = [];
@@ -42,7 +42,7 @@ describe('Blob storage', () => {
     const info = await avatars.upload('users/1.png', png, { contentType: 'image/png' });
     assert.strictEqual(info.size, 1234);
     assert.strictEqual(info.contentType, 'image/png');
-    assert.strictEqual(info.etag, md5(png));
+    assert.strictEqual(info.etag, sha256(png));
     assert.ok(info.uploadedAt instanceof Date);
 
     const file = await avatars.download('users/1.png');
@@ -265,7 +265,7 @@ describe('Blob storage: streaming', () => {
 
     const info = await bucket.upload('big.bin', Readable.from(pieces));
     assert.strictEqual(info.size, data.byteLength);
-    assert.strictEqual(info.etag, md5(data));
+    assert.strictEqual(info.etag, sha256(data));
 
     const dl = await bucket.downloadStream('big.bin');
     assert.strictEqual(dl!.size, data.byteLength);
@@ -331,14 +331,14 @@ describe('Blob storage: checksums', () => {
   test('rejects uploads whose content does not match the expected MD5', async () => {
     const { db, bucket } = await withBucket();
     await assert.rejects(
-      () => bucket.upload('f', 'hello', { md5: md5('something else') }),
+      () => bucket.upload('f', 'hello', { sha256: sha256('something else') }),
       (e: StorageError) => e.code === 'CHECKSUM_MISMATCH'
     );
     assert.strictEqual(await bucket.stat('f'), null);
     assert.strictEqual((await db.query('SELECT id FROM _storage_chunks;')).rowCount, 0);
 
-    const ok = await bucket.upload('f', 'hello', { md5: md5('hello').toUpperCase() });
-    assert.strictEqual(ok.etag, md5('hello'));
+    const ok = await bucket.upload('f', 'hello', { sha256: sha256('hello').toUpperCase() });
+    assert.strictEqual(ok.etag, sha256('hello'));
     await db.close();
   });
 
@@ -436,7 +436,7 @@ describe('Blob storage on disk', () => {
     const f = await media.download('clips/a.bin');
     assert.strictEqual(f!.contentType, 'video/webm');
     assert.deepStrictEqual(f!.metadata, { camera: 'front' });
-    assert.strictEqual(f!.etag, md5(big));
+    assert.strictEqual(f!.etag, sha256(big));
     assert.ok(Buffer.from(f!.data).equals(Buffer.from(big)));
     assert.deepStrictEqual(keysOf(await media.list({ prefix: 'clips/' })), ['clips/a.bin', 'clips/b.txt']);
     await db.close();
@@ -495,7 +495,7 @@ describe('Blob storage on disk', () => {
     const f = await db.storage.bucket('legacy').download('docs/old.bin');
     assert.ok(f);
     assert.strictEqual(f.contentType, 'application/x-old');
-    assert.strictEqual(f.etag, md5(old));
+    assert.strictEqual(f.etag, sha256(old));
     assert.deepStrictEqual(f.metadata, {});
     assert.ok(Buffer.from(f.data).equals(Buffer.from(old)));
     assert.ok(!(await db.getTables()).includes('_storage_data'));
