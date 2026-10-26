@@ -1,6 +1,6 @@
 {
   "name": "@bigsur/antopus",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Zero-dependency embedded database in pure TypeScript: SQL, documents, typed ORM, transactions, full-text/vector/geo search, blob storage, RLS and a Studio UI.",
   "repository": {
     "type": "git",

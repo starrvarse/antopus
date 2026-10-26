@@ -39,8 +39,12 @@ function extractJsonPath(obj: any, path: string): any {
   const parts = clean.split('.');
   let curr = obj;
   for (const p of parts) {
-    if (curr === null || curr === undefined) return null;
-    curr = curr[p];
+    if (curr === null || typeof curr !== 'object') return null;
+    // Never traverse the prototype chain: $.__proto__, $.constructor, $.prototype and any
+    // non-own key resolve to null (correct JSON-path semantics; blocks prototype traversal).
+    if (p === '__proto__' || p === 'constructor' || p === 'prototype') return null;
+    if (!Object.prototype.hasOwnProperty.call(curr, p)) return null;
+    curr = (curr as any)[p];
   }
   return curr;
 }
@@ -125,9 +129,25 @@ function bindExpr(expr: Expr, params: any[], start: number): { expr: Expr; next:
   return { expr: { ...expr, args }, next };
 }
 
-function likeToRegExp(pattern: string): RegExp {
-  const body = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.');
-  return new RegExp('^' + body + '$', 'is');
+/**
+ * SQL LIKE matching, case-insensitive: `%` matches any sequence, `_` any single
+ * character, everything else literal. A linear greedy matcher (not a regex), so a
+ * pattern full of `%` wildcards can never cause catastrophic backtracking (ReDoS) —
+ * the previous `%`→`.*` regex went exponential (8 wildcards ≈ 4 s, freezing the engine).
+ */
+function likeMatch(value: string, pattern: string): boolean {
+  const s = value.toLowerCase();
+  const p = pattern.toLowerCase();
+  const n = s.length, m = p.length;
+  let i = 0, j = 0, star = -1, mark = 0;
+  while (i < n) {
+    if (j < m && (p[j] === '_' || p[j] === s[i])) { i++; j++; }
+    else if (j < m && p[j] === '%') { star = j++; mark = i; }
+    else if (star !== -1) { j = star + 1; i = ++mark; }
+    else return false;
+  }
+  while (j < m && p[j] === '%') j++;
+  return j === m;
 }
 
 function matchesWhere(row: Row, whereClauses: WhereClause[]): boolean {
@@ -160,7 +180,7 @@ function matchesWhere(row: Row, whereClauses: WhereClause[]): boolean {
         break;
       case 'LIKE': {
         if (nullish(val) || nullish(expected)) return false;
-        if (!likeToRegExp(str(expected)).test(str(val))) return false;
+        if (!likeMatch(str(val), str(expected))) return false;
         break;
       }
       default:

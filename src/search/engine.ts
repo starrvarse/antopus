@@ -222,6 +222,25 @@ interface DocEntries {
   geo: { field: string; hash: string }[];
 }
 
+/**
+ * Linear wildcard match (no regex), so a pattern full of `*` can never cause catastrophic
+ * backtracking (ReDoS) — the previous `*`→`.*` regex went exponential. `*` matches any
+ * sequence; `?` matches any single character only when `questionMark` is true (otherwise literal).
+ */
+function wildcardMatch(value: string, pattern: string, questionMark: boolean): boolean {
+  const n = value.length, m = pattern.length;
+  let i = 0, j = 0, star = -1, mark = 0;
+  while (i < n) {
+    const pc = pattern[j];
+    if (j < m && pc !== '*' && (pc === value[i] || (questionMark && pc === '?'))) { i++; j++; }
+    else if (j < m && pc === '*') { star = j++; mark = i; }
+    else if (star !== -1) { j = star + 1; i = ++mark; }
+    else return false;
+  }
+  while (j < m && pattern[j] === '*') j++;
+  return j === m;
+}
+
 /** Key of one piece of a stored vector: field, document, piece number (sorts in piece order) */
 function pieceKey(field: string, id: string, piece: number): string {
   return field + SEP + id + SEP + piece.toString(36).padStart(2, '0');
@@ -1176,8 +1195,7 @@ class IndexCore {
         const [field, opts] = fieldAndOptions(body, 'value');
         const pattern = this.normalizeLiteral(field, String(opts.value));
         const literal = pattern.split(/[*?]/)[0];
-        const re = new RegExp('^' + pattern.split('').map(ch => (ch === '*' ? '.*' : ch === '?' ? '.' : ch.replace(/[.+^${}()|[\]\\]/g, '\\$&'))).join('') + '$');
-        const terms = await this.expandTerms(field, literal, t => re.test(t), MAX_PREFIX_EXPANSIONS);
+        const terms = await this.expandTerms(field, literal, t => wildcardMatch(t, pattern, true), MAX_PREFIX_EXPANSIONS);
         this.note(ctx, field, terms);
         return this.termsToScores(field, terms, opts.boost ?? 1, false);
       }
@@ -1830,8 +1848,7 @@ class IndexCore {
     const [name, boostText] = spec.split('^');
     const boost = boostText ? Number(boostText) || 1 : 1;
     if (!name.includes('*')) return [{ field: name, boost }];
-    const re = new RegExp('^' + name.split('*').map(s => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
-    return Object.keys(this.def.mappings).filter(f => re.test(f)).map(field => ({ field, boost }));
+    return Object.keys(this.def.mappings).filter(f => wildcardMatch(f, name, false)).map(field => ({ field, boost }));
   }
 
   // ---------- Sorting, highlighting, aggregations ----------
