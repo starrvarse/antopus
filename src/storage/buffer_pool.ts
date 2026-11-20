@@ -193,13 +193,18 @@ export class BufferPoolManager {
   }
 
   /** Make every change since the last commit durable in the log */
-  async commitPages(): Promise<void> {
+  async commitPages(deferSync = false): Promise<void> {
     if (!this.log) return this.flushAll();
     const pages = [...this.dirtyPages];
-    await this.log.commit(pages);
+    await this.log.commit(pages, deferSync);
     for (const page of pages) page.isDirty = false;
     this.dirtyPages.clear();
     this.grownPages = [];
+  }
+
+  /** After commitPages(true): resolves once the commit is as safe on disk as the sync mode promises */
+  whenDurable(): Promise<void> | null {
+    return this.log?.whenDurable?.() ?? null;
   }
 
   /**

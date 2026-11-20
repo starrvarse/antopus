@@ -1,5 +1,5 @@
-import * as crypto from 'node:crypto';
 import { Catalog, TableIndex, TableSchema } from './catalog.js';
+import { DEFAULT_SQL_LIMITS, PlanRow, QueryEngine, SqlLimits, truth } from './query.js';
 import { RecordCodec, Value } from '../storage/record.js';
 import { BTreeKey } from '../btree/btree.js';
 import {
@@ -13,10 +13,34 @@ import {
   WhereClause,
   Expr,
   SelectItem,
+  SelectQuery,
+  ExplainStatement,
+  CreateViewStatement,
+  DropViewStatement,
+  AlterTableStatement,
+  QueryItem,
   AGGREGATE_FUNCTIONS,
   containsAggregate,
 } from '../parser/sql.js';
 import { RLSEngine } from '../rls/rls.js';
+import {
+  Row,
+  Call,
+  Accumulator,
+  INTEGER_TYPES,
+  UNORDERED,
+  accumulateValue,
+  callScalar,
+  compareValues,
+  extractJsonPath,
+  finishAggregate,
+  indexValuePart,
+  likeMatch,
+  nonUniqueEntryKey,
+  nullish,
+  str,
+  topRows,
+} from './values.js';
 import type { TransactionManager } from '../storage/transactions.js';
 
 export interface QueryResult<T = Record<string, any>> {
@@ -25,82 +49,11 @@ export interface QueryResult<T = Record<string, any>> {
   insertId?: number | string;
 }
 
-type Row = Record<string, any>;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 const NUMERIC_TYPES = new Set(['INTEGER', 'INT', 'REAL', 'FLOAT', 'DOUBLE', 'NUMERIC', 'BIGINT']);
-
-function extractJsonPath(obj: any, path: string): any {
-  if (!obj || typeof obj !== 'object') return null;
-  // e.g. "$.user.name" or "$.role"
-  const clean = path.replace(/^\$\.?/, '');
-  const parts = clean.split('.');
-  let curr = obj;
-  for (const p of parts) {
-    if (curr === null || typeof curr !== 'object') return null;
-    // Never traverse the prototype chain: $.__proto__, $.constructor, $.prototype and any
-    // non-own key resolve to null (correct JSON-path semantics; blocks prototype traversal).
-    if (p === '__proto__' || p === 'constructor' || p === 'prototype') return null;
-    if (!Object.prototype.hasOwnProperty.call(curr, p)) return null;
-    curr = (curr as any)[p];
-  }
-  return curr;
-}
-
-const nullish = (v: unknown) => v === null || v === undefined;
-const str = (v: unknown) => (v instanceof Uint8Array ? textDecoder.decode(v) : String(v));
-
-/** Scalar SQL functions (NULL in, NULL out unless noted) */
-const SCALAR_FUNCTIONS: Record<string, (...args: any[]) => any> = {
-  LOWER: s => (nullish(s) ? null : str(s).toLowerCase()),
-  UPPER: s => (nullish(s) ? null : str(s).toUpperCase()),
-  LENGTH: s => (nullish(s) ? null : s instanceof Uint8Array ? s.byteLength : str(s).length),
-  TRIM: s => (nullish(s) ? null : str(s).trim()),
-  LTRIM: s => (nullish(s) ? null : str(s).trimStart()),
-  RTRIM: s => (nullish(s) ? null : str(s).trimEnd()),
-  ABS: x => (nullish(x) ? null : Math.abs(Number(x))),
-  ROUND: (x, digits = 0) => {
-    if (nullish(x)) return null;
-    const f = 10 ** Number(digits);
-    return Math.round(Number(x) * f) / f;
-  },
-  COALESCE: (...args) => args.find(v => !nullish(v)) ?? null,
-  IFNULL: (a, b) => (nullish(a) ? b ?? null : a),
-  NULLIF: (a, b) => (a == b ? null : a),
-  SUBSTR: (s, start, length) => {
-    if (nullish(s) || nullish(start)) return null;
-    const text = str(s);
-    // 1-based like SQL; a negative start counts from the end
-    const n = Number(start);
-    const from = n > 0 ? n - 1 : n < 0 ? Math.max(text.length + n, 0) : 0;
-    return length === undefined ? text.slice(from) : text.slice(from, from + Math.max(Number(length), 0));
-  },
-  REPLACE: (s, find, replacement) => (nullish(s) || nullish(find) ? null : str(s).split(str(find)).join(nullish(replacement) ? '' : str(replacement))),
-  INSTR: (s, find) => (nullish(s) || nullish(find) ? null : str(s).indexOf(str(find)) + 1),
-  JSON_EXTRACT: (value, path) => {
-    if (nullish(value) || nullish(path)) return null;
-    if (typeof value === 'string') {
-      try {
-        value = JSON.parse(value);
-      } catch {
-        return null;
-      }
-    }
-    return extractJsonPath(value, String(path)) ?? null;
-  },
-};
-SCALAR_FUNCTIONS.SUBSTRING = SCALAR_FUNCTIONS.SUBSTR;
-
-function callScalar(name: string, args: any[]): any {
-  const fn = SCALAR_FUNCTIONS[name];
-  if (!fn) {
-    if (AGGREGATE_FUNCTIONS.has(name)) throw new Error(`Aggregate function ${name}() is not allowed here`);
-    throw new Error(`Unknown function ${name}()`);
-  }
-  return fn(...args);
-}
 
 /** Value of an expression for one row (no aggregates) */
 function evalExpr(expr: Expr, row: Row): any {
@@ -113,6 +66,9 @@ function evalExpr(expr: Expr, row: Row): any {
       throw new Error('* is only allowed in COUNT(*)');
     case 'call':
       return callScalar(expr.name, expr.args.map(a => evalExpr(a, row)));
+    default:
+      // The simple statements only hold the four kinds above; the rest runs in the query engine
+      throw new Error(`Unexpected ${expr.kind} expression in a simple statement`);
   }
 }
 
@@ -127,27 +83,6 @@ function bindExpr(expr: Expr, params: any[], start: number): { expr: Expr; next:
     return bound.expr;
   });
   return { expr: { ...expr, args }, next };
-}
-
-/**
- * SQL LIKE matching, case-insensitive: `%` matches any sequence, `_` any single
- * character, everything else literal. A linear greedy matcher (not a regex), so a
- * pattern full of `%` wildcards can never cause catastrophic backtracking (ReDoS) —
- * the previous `%`→`.*` regex went exponential (8 wildcards ≈ 4 s, freezing the engine).
- */
-function likeMatch(value: string, pattern: string): boolean {
-  const s = value.toLowerCase();
-  const p = pattern.toLowerCase();
-  const n = s.length, m = p.length;
-  let i = 0, j = 0, star = -1, mark = 0;
-  while (i < n) {
-    if (j < m && (p[j] === '_' || p[j] === s[i])) { i++; j++; }
-    else if (j < m && p[j] === '%') { star = j++; mark = i; }
-    else if (star !== -1) { j = star + 1; i = ++mark; }
-    else return false;
-  }
-  while (j < m && p[j] === '%') j++;
-  return j === m;
 }
 
 function matchesWhere(row: Row, whereClauses: WhereClause[]): boolean {
@@ -190,31 +125,6 @@ function matchesWhere(row: Row, whereClauses: WhereClause[]): boolean {
   return true;
 }
 
-/** SQL sort order: NULL first, then numbers, then text, then everything else */
-function compareValues(a: any, b: any): number {
-  const rank = (v: any) => (nullish(v) ? 0 : typeof v === 'number' || typeof v === 'bigint' || typeof v === 'boolean' ? 1 : typeof v === 'string' ? 2 : 3);
-  const ra = rank(a);
-  const rb = rank(b);
-  if (ra !== rb) return ra - rb;
-  if (ra === 0) return 0;
-  if (ra === 1) return Number(a) - Number(b);
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
-// ---------- Aggregates ----------
-
-type Call = Expr & { kind: 'call' };
-
-interface Accumulator {
-  count: number;
-  sum: number;
-  best: any;
-  parts: string[];
-  seen?: Set<string>;
-}
-
 function accumulate(call: Call, acc: Accumulator, row: Row): void {
   const arg = call.args[0];
   if (!arg) throw new Error(`${call.name}() needs an argument`);
@@ -222,53 +132,7 @@ function accumulate(call: Call, acc: Accumulator, row: Row): void {
     acc.count++;
     return;
   }
-  const v = evalExpr(arg, row);
-  if (nullish(v)) return;
-  if (acc.seen) {
-    const key = typeof v === 'string' ? 's' + v : JSON.stringify(v);
-    if (acc.seen.has(key)) return;
-    acc.seen.add(key);
-  }
-  acc.count++;
-  switch (call.name) {
-    case 'SUM':
-    case 'AVG':
-    case 'TOTAL': {
-      const n = Number(v);
-      if (Number.isFinite(n)) acc.sum += n;
-      break;
-    }
-    case 'MIN':
-      if (acc.best === undefined || compareValues(v, acc.best) < 0) acc.best = v;
-      break;
-    case 'MAX':
-      if (acc.best === undefined || compareValues(v, acc.best) > 0) acc.best = v;
-      break;
-    case 'GROUP_CONCAT':
-      acc.parts.push(str(v));
-      break;
-  }
-}
-
-function finishAggregate(call: Call, acc: Accumulator): any {
-  switch (call.name) {
-    case 'COUNT':
-      return acc.count;
-    case 'SUM':
-      return acc.count ? acc.sum : null;
-    case 'TOTAL':
-      return acc.sum;
-    case 'AVG':
-      return acc.count ? acc.sum / acc.count : null;
-    case 'MIN':
-    case 'MAX':
-      return acc.best ?? null;
-    case 'GROUP_CONCAT': {
-      const sep = call.args[1]?.kind === 'literal' ? String(call.args[1].value) : ',';
-      return acc.parts.length ? acc.parts.join(sep) : null;
-    }
-  }
-  throw new Error(`Unknown aggregate ${call.name}()`);
+  accumulateValue(call, acc, evalExpr(arg, row));
 }
 
 function collectAggregates(expr: Expr, out: Call[]): void {
@@ -299,72 +163,9 @@ function evalGroupExpr(expr: Expr, group: Group): any {
       if (acc) return finishAggregate(expr, acc);
       return callScalar(expr.name, expr.args.map(a => evalGroupExpr(a, group)));
     }
+    default:
+      throw new Error(`Unexpected ${expr.kind} expression in a simple statement`);
   }
-}
-
-/**
- * Keep the `wanted` best rows by cmp. Memory stays bounded: once the buffer is twice as big as
- * needed it is sorted and cut back.
- */
-async function topRows(rows: AsyncIterable<Row> | Iterable<Row>, cmp: (a: Row, b: Row) => number, wanted: number): Promise<Row[]> {
-  const out: Row[] = [];
-  if (wanted <= 0) return out;
-  for await (const row of rows) {
-    out.push(row);
-    if (out.length > wanted * 2 + 64) {
-      out.sort(cmp);
-      out.length = wanted;
-    }
-  }
-  out.sort(cmp);
-  if (out.length > wanted) out.length = wanted;
-  return out;
-}
-
-const INTEGER_TYPES = new Set(['INTEGER', 'INT', 'BIGINT']);
-
-/** Order-preserving text for a number, so comparing the strings sorts the numbers */
-function sortableNumber(n: number): string {
-  const view = new DataView(new ArrayBuffer(8));
-  view.setFloat64(0, n === 0 ? 0 : n);
-  let hi = view.getUint32(0);
-  let lo = view.getUint32(4);
-  if (hi & 0x80000000) {
-    hi = ~hi >>> 0;
-    lo = ~lo >>> 0;
-  } else {
-    hi = (hi | 0x80000000) >>> 0;
-  }
-  return hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
-}
-
-/** Thrown when an index turns out not to hold its values in order (hashed long values) */
-const UNORDERED = Symbol('unordered');
-
-/**
- * Non-unique index entries are keyed "<value>\0<primary key>" so many rows can share a value;
- * an equality lookup scans the "<value>\0" prefix. Values are tagged by type and escaped so
- * they never contain the separator. Very long values are hashed (lookups re-check the row).
- */
-function indexValuePart(value: unknown, sortable = false): string {
-  let s: string;
-  if (sortable && typeof value === 'number') s = 'N' + sortableNumber(value);
-  else if (sortable && typeof value === 'bigint' && Number.isSafeInteger(Number(value))) s = 'N' + sortableNumber(Number(value));
-  else if (typeof value === 'number') s = 'n' + String(value);
-  else if (typeof value === 'boolean') s = 'b' + (value ? '1' : '0');
-  else if (typeof value === 'bigint') s = 'n' + value.toString();
-  else if (typeof value === 'string') s = 's' + value;
-  else s = 'j' + JSON.stringify(value);
-  s = s.replace(/\u0001/g, '\u0001\u0002').replace(/\u0000/g, '\u0001\u0001');
-  return s.length > 400 ? 'h' + crypto.createHash('sha256').update(s).digest('hex') : s;
-}
-
-/**
- * Indexes created by this version store numbers order-preserving ("sortable"), so ORDER BY can
- * walk them; older indexes keep their original encoding.
- */
-function nonUniqueEntryKey(value: unknown, pk: unknown, sortable = false): string {
-  return indexValuePart(value, sortable) + '\u0000' + indexValuePart(pk, sortable);
 }
 
 /** Planned way of finding the rows a WHERE clause can match */
@@ -377,10 +178,15 @@ interface RowSource {
 /** Called after a row is written: (null, row) insert, (old, new) update, (old, null) delete */
 export type RowListener = (oldRow: Row | null, newRow: Row | null) => Promise<void>;
 
+/** Tables Antopus keeps for itself (search indexes, file storage, collections, keys): not for ALTER TABLE or views */
+const INTERNAL_PREFIXES = ['_search_', '_storage_', '_antopus_', '_doc_'];
+const isInternalName = (name: string) => INTERNAL_PREFIXES.some(p => name.startsWith(p));
+
 export class QueryExecutor {
   private catalog: Catalog;
   private rls: RLSEngine;
   private listeners = new Map<string, Set<RowListener>>();
+  private engine: QueryEngine;
 
   /**
    * @param ready resolves once the database (including anything listening for row changes)
@@ -392,10 +198,20 @@ export class QueryExecutor {
     private ready: () => Promise<void> = async () => {},
     private txm: TransactionManager | null = null,
     /** Runs a read so it sees one consistent state even if another process writes meanwhile */
-    private consistentRead: <T>(fn: () => Promise<T>) => Promise<T> = fn => fn()
+    private consistentRead: <T>(fn: () => Promise<T>) => Promise<T> = fn => fn(),
+    /** Bounds for recursive queries and joins (see SqlLimits) */
+    limits: Partial<SqlLimits> = {}
   ) {
     this.catalog = catalog;
     this.rls = rls;
+    this.engine = new QueryEngine({
+      catalog,
+      rls,
+      limits: { ...DEFAULT_SQL_LIMITS, ...limits },
+      deserializeRow: (table, buffer) => this.deserializeRow(table, buffer),
+      coerce: (table, column, value) => this.coerce(table, column, value),
+      decodeUniquePk: (table, raw) => this.decodeUniquePk(table, raw),
+    });
   }
 
   /** Run a write all-or-nothing: in the caller's transaction, or in its own */
@@ -425,6 +241,10 @@ export class QueryExecutor {
     switch (stmt.type) {
       case 'SELECT':
         return this.consistentRead(() => this.executeSelect(stmt, params, securityContext));
+      case 'QUERY':
+        return this.consistentRead(() => this.executeQuery(stmt, params, securityContext));
+      case 'EXPLAIN':
+        return this.consistentRead(() => this.executeExplain(stmt, params, securityContext));
       case 'BEGIN':
         await this.requireTxm().begin();
         return empty;
@@ -450,6 +270,12 @@ export class QueryExecutor {
           return this.executeDelete(stmt, params, securityContext);
         case 'DROP_TABLE':
           return this.executeDropTable(stmt);
+        case 'CREATE_VIEW':
+          return this.executeCreateView(stmt);
+        case 'DROP_VIEW':
+          return this.executeDropView(stmt);
+        case 'ALTER_TABLE':
+          return this.executeAlterTable(stmt);
         default:
           throw new Error(`Unsupported statement type: ${(stmt as any).type}`);
       }
@@ -508,83 +334,345 @@ export class QueryExecutor {
 
   private async executeInsert(stmt: InsertStatement, params: any[], securityContext?: any): Promise<QueryResult> {
     const table = this.requireTable(stmt.tableName);
+    if (stmt.rows) return this.executeInsertGeneral(table, stmt, stmt.rows, params, securityContext);
 
     let paramIdx = 0;
     let lastInsertId: any;
-    const autoCol = this.autoKeyColumn(table);
-    const allCols = table.columns.map(c => c.name);
-
     for (const rawValues of stmt.values) {
       const boundValues = rawValues.map(v => (v === '?' ? params[paramIdx++] : v));
-      const rowObject: Row = {};
-
-      // Without a column list, values are for every column, or every column but the generated key
-      const cols = stmt.columns ?? (boundValues.length === allCols.length ? allCols : allCols.filter(n => n !== autoCol));
-      if (cols.length !== boundValues.length) {
-        throw new Error(`Table "${table.name}" has ${allCols.length} columns but ${boundValues.length} values were supplied`);
-      }
-      for (const col of cols) {
-        if (!allCols.includes(col)) throw new Error(`Column "${col}" does not exist in "${table.name}"`);
-      }
-
-      for (let i = 0; i < cols.length; i++) {
-        rowObject[cols[i]] = boundValues[i];
-      }
-
-      // Generate the key when it is left out. The counter only advances once the row is written,
-      // so a failed insert (constraint violation) does not burn an id.
-      let nextAutoIncId = table.nextAutoIncId;
-      if (autoCol && nullish(rowObject[autoCol])) {
-        nextAutoIncId = await this.freeKey(table, nextAutoIncId);
-        rowObject[autoCol] = nextAutoIncId++;
-      } else if (autoCol && typeof rowObject[autoCol] === 'number') {
-        // Explicit id supplied: keep the counter ahead of it to avoid future collisions
-        nextAutoIncId = Math.max(nextAutoIncId, Math.floor(rowObject[autoCol]) + 1);
-      }
-
-      if (nullish(rowObject[table.primaryKeyCol])) {
-        throw new Error(`NOT NULL constraint failed for ${table.name}.${table.primaryKeyCol} (primary key)`);
-      }
-
-      // Check NOT NULL
-      for (const col of table.columns) {
-        if (col.isNotNull && (rowObject[col.name] === null || rowObject[col.name] === undefined)) {
-          throw new Error(`NOT NULL constraint failed for ${table.name}.${col.name}`);
-        }
-      }
-
-      // Check RLS
-      if (!this.rls.authorize(table.name, 'INSERT', securityContext, rowObject)) {
-        throw new Error(`RLS violation: Unauthorized to INSERT into table "${table.name}"`);
-      }
-
-      const pkVal = rowObject[table.primaryKeyCol];
-      lastInsertId = pkVal;
-
-      // Encode values in column definition order
-      const orderedValues: Value[] = table.columns.map(c => rowObject[c.name] ?? null);
-      const encodedRow = RecordCodec.encode(orderedValues);
-
-      // Validate every constraint BEFORE writing anything, so a failed insert
-      // never leaves orphaned index entries behind.
-      if ((await table.btree.get(pkVal)) !== null) {
-        throw new Error(`Unique constraint violation: duplicate key "${pkVal}"`);
-      }
-      await this.assertUniqueIndexes(table, rowObject, pkVal);
-
-      // Insert into primary table B+ Tree, then secondary indexes
-      await table.btree.insert(pkVal, encodedRow);
-      table.nextAutoIncId = nextAutoIncId;
-      for (const index of table.indexes.values()) {
-        await this.indexInsert(table, index, rowObject, pkVal);
-      }
-      await this.notify(table, null, rowObject);
+      const rowObject = this.rowFromValues(table, stmt.columns, boundValues);
+      lastInsertId = (await this.writeNewRow(table, rowObject, securityContext))[table.primaryKeyCol];
     }
 
     return { rows: [], rowCount: stmt.values.length, insertId: lastInsertId };
   }
 
+  /** The row an INSERT describes: values by the column list, or by the table's columns */
+  private rowFromValues(table: TableSchema, columns: string[] | undefined, boundValues: any[]): Row {
+    const autoCol = this.autoKeyColumn(table);
+    const allCols = table.columns.map(c => c.name);
+    const rowObject: Row = {};
+
+    // Without a column list, values are for every column, or every column but the generated key
+    const cols = columns ?? (boundValues.length === allCols.length ? allCols : allCols.filter(n => n !== autoCol));
+    if (cols.length !== boundValues.length) {
+      throw new Error(`Table "${table.name}" has ${allCols.length} columns but ${boundValues.length} values were supplied`);
+    }
+    for (const col of cols) {
+      if (!allCols.includes(col)) throw new Error(`Column "${col}" does not exist in "${table.name}"`);
+    }
+
+    for (let i = 0; i < cols.length; i++) {
+      rowObject[cols[i]] = boundValues[i];
+    }
+    return rowObject;
+  }
+
+  /** Check a new row against every constraint and policy, then write it with its index entries. Returns the row as stored. */
+  private async writeNewRow(table: TableSchema, rowObject: Row, securityContext: any): Promise<Row> {
+    const autoCol = this.autoKeyColumn(table);
+
+    // Generate the key when it is left out. The counter only advances once the row is written,
+    // so a failed insert (constraint violation) does not burn an id.
+    let nextAutoIncId = table.nextAutoIncId;
+    if (autoCol && nullish(rowObject[autoCol])) {
+      nextAutoIncId = await this.freeKey(table, nextAutoIncId);
+      rowObject[autoCol] = nextAutoIncId++;
+    } else if (autoCol && typeof rowObject[autoCol] === 'number') {
+      // Explicit id supplied: keep the counter ahead of it to avoid future collisions
+      nextAutoIncId = Math.max(nextAutoIncId, Math.floor(rowObject[autoCol]) + 1);
+    }
+
+    if (nullish(rowObject[table.primaryKeyCol])) {
+      throw new Error(`NOT NULL constraint failed for ${table.name}.${table.primaryKeyCol} (primary key)`);
+    }
+
+    // Check NOT NULL
+    for (const col of table.columns) {
+      if (col.isNotNull && (rowObject[col.name] === null || rowObject[col.name] === undefined)) {
+        throw new Error(`NOT NULL constraint failed for ${table.name}.${col.name}`);
+      }
+    }
+
+    // Check RLS
+    if (!this.rls.authorize(table.name, 'INSERT', securityContext, rowObject)) {
+      throw new Error(`RLS violation: Unauthorized to INSERT into table "${table.name}"`);
+    }
+
+    const pkVal = rowObject[table.primaryKeyCol];
+
+    // Encode values in column definition order
+    const orderedValues: Value[] = table.columns.map(c => rowObject[c.name] ?? null);
+    const encodedRow = RecordCodec.encode(orderedValues);
+
+    // Validate every constraint BEFORE writing anything, so a failed insert
+    // never leaves orphaned index entries behind.
+    if ((await table.btree.get(pkVal)) !== null) {
+      throw new Error(`Unique constraint violation: duplicate key "${pkVal}"`);
+    }
+    await this.assertUniqueIndexes(table, rowObject, pkVal);
+
+    // Insert into primary table B+ Tree, then secondary indexes
+    await table.btree.insert(pkVal, encodedRow);
+    table.nextAutoIncId = nextAutoIncId;
+    for (const index of table.indexes.values()) {
+      await this.indexInsert(table, index, rowObject, pkVal);
+    }
+    await this.notify(table, null, rowObject);
+    return rowObject;
+  }
+
+  /** INSERT with expressions as values, ON CONFLICT and/or RETURNING */
+  private async executeInsertGeneral(table: TableSchema, stmt: InsertStatement, rows: Expr[][], params: any[], securityContext: any): Promise<QueryResult> {
+    const conflict = stmt.onConflict;
+    const pkCol = table.primaryKeyCol;
+    if (conflict?.target !== undefined && conflict.target !== pkCol && !table.indexes.get(conflict.target)?.isUnique) {
+      if (!table.columns.some(c => c.name === conflict.target)) throw new Error(`ON CONFLICT (${conflict.target}): column "${conflict.target}" does not exist in "${table.name}"`);
+      throw new Error(`ON CONFLICT (${conflict.target}): "${conflict.target}" is not the primary key or a unique column of "${table.name}"`);
+    }
+    // In DO UPDATE the row in the table is named by the table, the row that was to be inserted is "excluded"
+    const updateScope = conflict?.action === 'UPDATE' ? this.engine.rowScope([{ alias: table.name, table }, { alias: 'excluded', table, hidden: true }], params, securityContext) : null;
+    const assignments: { column: string; value: (rows: (Row | null)[]) => Promise<any> }[] = [];
+    for (const a of conflict?.set ?? []) {
+      if (!table.columns.some(c => c.name === a.column)) throw new Error(`Column "${a.column}" does not exist in "${table.name}"`);
+      assignments.push({ column: a.column, value: await updateScope!.expr(a.expr) });
+    }
+    const updateWhere = conflict?.where && updateScope ? await updateScope.expr(conflict.where) : null;
+    const returning = stmt.returning ? await this.returningFor(table, stmt.returning, params, securityContext) : null;
+
+    const out: Row[] = [];
+    let affected = 0;
+    let lastInsertId: any;
+    for (const exprs of rows) {
+      // Values are worked out row by row, so a subquery in a later row sees the rows before it
+      const scope = this.engine.rowScope([], params, securityContext);
+      const values: any[] = [];
+      for (const e of exprs) values.push(await (await scope.expr(e))([]));
+      const rowObject = this.rowFromValues(table, stmt.columns, values);
+
+      if (conflict) {
+        // The row must be one the caller may insert at all, whichever way the conflict goes
+        if (!this.rls.authorize(table.name, 'INSERT', securityContext, rowObject)) {
+          throw new Error(`RLS violation: Unauthorized to INSERT into table "${table.name}"`);
+        }
+        const existing = await this.conflictingRow(table, rowObject, conflict.target);
+        if (existing) {
+          if (conflict.action === 'NOTHING') continue;
+          // DO UPDATE changes a row that is already there: the caller must be allowed to see and to update it
+          if (!this.rls.authorize(table.name, 'SELECT', securityContext, existing) || !this.rls.authorize(table.name, 'UPDATE', securityContext, existing)) {
+            throw new Error(`RLS violation: Unauthorized to UPDATE table "${table.name}"`);
+          }
+          if (updateWhere && truth(await updateWhere([existing, rowObject])) !== true) continue;
+          const updated: Row = { ...existing };
+          for (const a of assignments) updated[a.column] = await a.value([existing, rowObject]);
+          await this.applyUpdates(table, [{ row: existing, updated }], assignments.map(a => a.column));
+          affected++;
+          lastInsertId = updated[pkCol];
+          if (returning) out.push(await returning(updated));
+          continue;
+        }
+      }
+      const stored = await this.writeNewRow(table, rowObject, securityContext);
+      affected++;
+      lastInsertId = stored[pkCol];
+      if (returning) out.push(await returning(stored));
+    }
+    return { rows: out, rowCount: affected, insertId: lastInsertId };
+  }
+
+  /** The row already in the table that a new row would collide with: on the given column, else on the key or any unique column */
+  private async conflictingRow(table: TableSchema, row: Row, target: string | undefined): Promise<Row | null> {
+    const pkCol = table.primaryKeyCol;
+    const byKey = async (key: unknown): Promise<Row | null> => {
+      if (typeof key !== 'number' && typeof key !== 'string') return null;
+      const raw = await table.btree.get(key);
+      return raw ? this.deserializeRow(table, raw) : null;
+    };
+    if (target === undefined || target === pkCol) {
+      const found = await byKey(row[pkCol]);
+      if (found || target === pkCol) return found;
+    }
+    for (const [column, index] of table.indexes) {
+      if (!index.isUnique || (target !== undefined && target !== column)) continue;
+      const value = row[column];
+      if (nullish(value) || typeof value === 'object') continue;
+      const raw = await index.btree.get(value);
+      if (!raw) continue;
+      const found = await byKey(this.decodeUniquePk(table, raw));
+      if (found) return found;
+    }
+    return null;
+  }
+
+  /**
+   * RETURNING: the listed values of a row that was written. A row the caller's SELECT policy
+   * hides is never handed back: the statement fails instead (and is undone), as in PostgreSQL.
+   */
+  private async returningFor(table: TableSchema, items: QueryItem[], params: any[], securityContext: any): Promise<(row: Row) => Promise<Row>> {
+    const scope = this.engine.rowScope([{ alias: table.name, table }], params, securityContext);
+    const projection = await scope.items(items);
+    return async row => {
+      if (!this.rls.authorize(table.name, 'SELECT', securityContext, row)) {
+        throw new Error(`RLS violation: RETURNING would show a row of "${table.name}" that its SELECT policy hides from you`);
+      }
+      return projection.project([row]);
+    };
+  }
+
+  /**
+   * Write changed rows (old row → new row) with their index entries. Every row is checked
+   * against the constraints before any is written, so a failure leaves nothing half done.
+   * @param columns the columns the statement sets
+   */
+  private async applyUpdates(table: TableSchema, pairs: { row: Row; updated: Row }[], columns: string[]): Promise<void> {
+    const pkCol = table.primaryKeyCol;
+    const moves = (p: { row: Row; updated: Row }) => p.updated[pkCol] !== p.row[pkCol];
+    const touchedIndexCols = [...table.indexes.keys()].filter(c => columns.includes(c));
+    const newKeys = new Set<string>();
+    const newUnique = new Map<string, Set<string>>();
+    for (const pair of pairs) {
+      const { row, updated } = pair;
+      if (columns.includes(pkCol)) {
+        updated[pkCol] = this.coerce(table, pkCol, updated[pkCol]);
+        const v = updated[pkCol];
+        if (nullish(v)) throw new Error(`NOT NULL constraint failed for ${table.name}.${pkCol} (primary key)`);
+        if (typeof v !== 'number' && typeof v !== 'string') throw new Error(`Primary key "${pkCol}" must be a number or text`);
+      }
+      for (const col of table.columns) {
+        if (col.isNotNull && nullish(updated[col.name])) throw new Error(`NOT NULL constraint failed for ${table.name}.${col.name}`);
+      }
+      if (moves(pair)) {
+        const key = typeof updated[pkCol] + String(updated[pkCol]);
+        if ((await table.btree.get(updated[pkCol])) !== null || newKeys.has(key)) {
+          throw new Error(`Unique constraint violation: duplicate key "${updated[pkCol]}"`);
+        }
+        newKeys.add(key);
+      }
+      await this.assertUniqueIndexes(table, updated, row[pkCol]);
+      // Two rows of the same statement must not end up with the same unique value either
+      for (const col of touchedIndexCols) {
+        const v = updated[col];
+        if (!table.indexes.get(col)!.isUnique || nullish(v) || typeof v === 'object') continue;
+        const seen = newUnique.get(col) ?? new Set<string>();
+        newUnique.set(col, seen);
+        const key = typeof v + String(v);
+        if (seen.has(key)) throw new Error(`Unique constraint violation: the statement gives "${col}" = "${v}" to more than one row`);
+        seen.add(key);
+      }
+    }
+
+    for (const pair of pairs) {
+      const { row, updated } = pair;
+      const pk = row[pkCol];
+      const encoded = RecordCodec.encode(table.columns.map(c => updated[c.name] ?? null));
+      if (moves(pair)) {
+        // The row moves to a new key: every index entry points at the key, so all of them move
+        const newPk = updated[pkCol];
+        await table.btree.delete(pk);
+        await table.btree.insert(newPk, encoded);
+        for (const index of table.indexes.values()) {
+          await this.indexRemove(table, index, row, pk);
+          await this.indexInsert(table, index, updated, newPk);
+        }
+        if (this.autoKeyColumn(table) === pkCol && typeof newPk === 'number') {
+          table.nextAutoIncId = Math.max(table.nextAutoIncId, Math.floor(newPk) + 1);
+        }
+        // To listeners (search indexes keyed by primary key) this is a delete plus an insert
+        await this.notify(table, row, null);
+        await this.notify(table, null, updated);
+        continue;
+      }
+      await table.btree.insert(pk, encoded, true);
+      // Move index entries only for indexed columns whose value actually changed
+      for (const col of touchedIndexCols) {
+        if (JSON.stringify(row[col] ?? null) === JSON.stringify(updated[col] ?? null)) continue;
+        const index = table.indexes.get(col)!;
+        await this.indexRemove(table, index, row, pk);
+        await this.indexInsert(table, index, updated, pk);
+      }
+      await this.notify(table, row, updated);
+    }
+  }
+
+  /** A SELECT in the general form: joins, subqueries, WITH, views, UNION, any expression */
+  private async executeQuery(query: SelectQuery, params: any[], securityContext?: any): Promise<QueryResult> {
+    const { rows } = await this.engine.select(query, params, securityContext);
+    return { rows, rowCount: rows.length };
+  }
+
+  /** EXPLAIN: how the SELECT would be run. Reads no rows, so it shows nothing row-level security hides. */
+  private async executeExplain(stmt: ExplainStatement, params: any[], securityContext?: any): Promise<QueryResult> {
+    const inner = stmt.statement;
+    let rows: PlanRow[];
+    if (inner.type === 'QUERY') rows = await this.engine.explain(inner, params, securityContext);
+    else if (!this.catalog.getTable(inner.tableName) && this.catalog.getView(inner.tableName) && inner.query) rows = await this.engine.explain(inner.query, params, securityContext);
+    else rows = await this.explainSimple(inner, securityContext);
+    return { rows, rowCount: rows.length };
+  }
+
+  /** The plan of a simple SELECT, from the same decisions executeSelect makes */
+  private async explainSimple(stmt: SelectStatement, securityContext: any): Promise<PlanRow[]> {
+    const table = this.requireTable(stmt.tableName);
+    // Parameters have no values here: any value that is not NULL stands in for them
+    const where = (stmt.where ?? []).map(w => ({ ...w, value: w.value === '?' ? 0 : w.value }));
+    const hidden = this.rls.restricts(table.name, 'SELECT', securityContext);
+    const total = await table.btree.count();
+    const out: PlanRow[] = [];
+    const note = (fields: Partial<PlanRow> & { detail: string }) => {
+      out.push({ id: out.length + 1, parent: 0, table: null, scan: null, index: null, join: null, estimatedRows: null, ...fields });
+    };
+    const estimate = (n: number) => (hidden ? null : Math.round(n));
+    const pk = table.primaryKeyCol;
+    const aggregate = !!stmt.groupBy || !!stmt.items?.some(i => containsAggregate(i.expr));
+    const order = stmt.orderBy;
+    const wanted = stmt.limit === undefined ? Infinity : (stmt.offset ?? 0) + stmt.limit;
+
+    if (aggregate && this.countOnly(stmt) && !hidden) {
+      if (where.length === 0) {
+        note({ table: table.name, scan: 'row count', estimatedRows: 1, detail: `COUNT ${table.name} FROM THE STORED ROW COUNT (rows not read)` });
+        return out;
+      }
+      const viaIndex = this.countPlan(table, where);
+      if (viaIndex) {
+        note({
+          table: table.name,
+          scan: viaIndex.kind === 'index' ? 'index lookup, index only' : 'primary key range, index only',
+          index: viaIndex.kind === 'index' ? viaIndex.index.name : null,
+          estimatedRows: estimate(viaIndex.kind === 'index' ? await this.engine.estimateMatches(viaIndex.index) : total / 3),
+          detail: viaIndex.kind === 'index' ? `COUNT ${table.name} USING INDEX ${viaIndex.index.name} (${viaIndex.index.column} = ?) (index only, rows not read)` : `COUNT ${table.name} USING PRIMARY KEY RANGE (keys only, rows not read)`,
+        });
+        return out;
+      }
+    }
+
+    const access = await this.simpleAccess(table, where);
+    const byTableColumn = !!order && table.columns.some(c => c.name === order.column);
+    const orderIndex = !aggregate && order && byTableColumn && order.column !== pk ? await this.orderIndex(table, where, order, wanted) : null;
+    if (orderIndex) {
+      note({ table: table.name, scan: 'index order', index: orderIndex.name, estimatedRows: estimate(Math.min(total, wanted)), detail: `SCAN ${table.name} USING INDEX ${orderIndex.name} IN ORDER (${order!.column} ${order!.direction}, stops at LIMIT)` });
+    } else if (access.kind === 'pk') {
+      note({ table: table.name, scan: 'primary key lookup', estimatedRows: estimate(1), detail: `SEARCH ${table.name} USING PRIMARY KEY (${pk} = ?)` });
+    } else if (access.kind === 'index') {
+      note({ table: table.name, scan: 'index lookup', index: access.index.name, estimatedRows: estimate(await this.engine.estimateMatches(access.index)), detail: `SEARCH ${table.name} USING INDEX ${access.index.name} (${access.index.column} = ?)` });
+    } else if (access.kind === 'range') {
+      note({ table: table.name, scan: 'primary key range', estimatedRows: estimate(total / 3), detail: `SEARCH ${table.name} USING PRIMARY KEY (range of ${pk})` });
+    } else {
+      const descending = !aggregate && order?.column === pk && order.direction === 'DESC';
+      note({ table: table.name, scan: 'full scan', estimatedRows: estimate(total), detail: `SCAN ${table.name}${descending ? ' (key order, descending)' : ''}` });
+    }
+    if (aggregate) note({ detail: stmt.groupBy ? `GROUP BY ${stmt.groupBy.join(', ')}` : 'AGGREGATE (one row)' });
+    const sorted = order && (aggregate || !byTableColumn || (!orderIndex && !(order.column === pk && (access.kind !== 'index' || access.index.isUnique))));
+    if (sorted) note({ detail: `SORT (${order!.column} ${order!.direction})` });
+    if (stmt.limit !== undefined) note({ detail: `LIMIT ${stmt.limit}${stmt.offset ? ` OFFSET ${stmt.offset}` : ''}` });
+    return out;
+  }
+
   private async executeSelect(stmt: SelectStatement, params: any[], securityContext?: any): Promise<QueryResult> {
+    if (!this.catalog.getTable(stmt.tableName) && this.catalog.getView(stmt.tableName)) {
+      // A view is read by the query engine; the parser kept the general form of the statement for this
+      if (!stmt.query) throw new Error(`"${stmt.tableName}" is a view: read it with a SQL SELECT`);
+      return this.executeQuery(stmt.query, params, securityContext);
+    }
     const table = this.requireTable(stmt.tableName);
     let paramIdx = 0;
     const items = stmt.items?.map(item => {
@@ -609,14 +697,14 @@ export class QueryExecutor {
     // ORDER BY a result column (alias or expression) rather than a table column: sort after projecting
     if (order && !table.columns.some(c => c.name === order.column)) {
       const name = this.outputColumn(stmt, items, order.column);
-      const source = this.rowSource(table, where, 'ASC');
+      const source = await this.rowSource(table, where, 'ASC');
       const rows = await topRows(this.projected(source.rows, visible, project), this.comparator(name, order.direction), wanted);
       const out = page(rows);
       return { rows: out, rowCount: out.length };
     }
 
     const direction = order && order.column === table.primaryKeyCol ? order.direction : 'ASC';
-    const source = this.rowSource(table, where, direction);
+    const source = await this.rowSource(table, where, direction);
     // Rows already arrive sorted when there is no ORDER BY, or it is on the primary key and the
     // plan walks the primary key in that direction. Then we can stop as soon as we have enough.
     const streamable = !order || (order.column === table.primaryKeyCol && source.pkOrdered);
@@ -653,13 +741,17 @@ export class QueryExecutor {
 
     let groups: Group[];
     const only = selected[0]?.expr;
-    if (selected.length === 1 && groupBy.length === 0 && where.length === 0 && only.kind === 'call' && only.name === 'COUNT' && only.args[0]?.kind === 'star') {
+    const countOnly = selected.length === 1 && groupBy.length === 0 && only.kind === 'call' && only.name === 'COUNT' && only.args[0]?.kind === 'star';
+    // COUNT(*) with a condition a key or index answers: count the entries, without reading a row.
+    // Only when no policy has to see the rows.
+    const counted = countOnly && where.length > 0 && !this.rls.restricts(table.name, 'SELECT', securityContext) ? await this.countByIndex(table, where) : null;
+    if (countOnly && only.kind === 'call' && (where.length === 0 || counted !== null)) {
       // COUNT(*) of a whole table: O(1) from the stored row count
-      const acc: Accumulator = { count: await this.countRows(table.name, securityContext), sum: 0, best: undefined, parts: [] };
+      const acc: Accumulator = { count: counted ?? (await this.countRows(table.name, securityContext)), sum: 0, best: undefined, parts: [] };
       groups = [{ first: {}, accs: new Map([[only, acc]]) }];
     } else {
       const byKey = new Map<string, Group>();
-      for await (const row of this.rowSource(table, where, 'ASC').rows) {
+      for await (const row of (await this.rowSource(table, where, 'ASC')).rows) {
         if (!matchesWhere(row, where) || !this.rls.authorize(table.name, 'SELECT', securityContext, row)) continue;
         const key = groupBy.length === 0 ? '' : JSON.stringify(groupBy.map(c => row[c] ?? null), (_k, v) => (typeof v === 'bigint' ? `${v}n` : v));
         let group = byKey.get(key);
@@ -688,6 +780,62 @@ export class QueryExecutor {
     const offset = stmt.offset ?? 0;
     rows = rows.slice(offset, stmt.limit === undefined ? undefined : offset + stmt.limit);
     return { rows, rowCount: rows.length };
+  }
+
+  /** SELECT COUNT(*) and nothing else, without GROUP BY */
+  private countOnly(stmt: SelectStatement): boolean {
+    const only = stmt.items?.length === 1 ? stmt.items[0].expr : null;
+    return !stmt.groupBy && !!only && only.kind === 'call' && only.name === 'COUNT' && only.args[0]?.kind === 'star';
+  }
+
+  /**
+   * Whether the rows a WHERE matches can be counted from an index or from the keys alone:
+   * one equality on a column with a (non-unique) index, or only ranges of the primary key.
+   */
+  private countPlan(table: TableSchema, where: WhereClause[]): { kind: 'index'; index: TableIndex; clause: WhereClause } | { kind: 'keys' } | null {
+    const plain = (w: WhereClause) => !w.isJsonExtract && !w.expr && !w.valueExpr && !nullish(w.value);
+    const scalar = (v: unknown) => typeof v === 'string' || typeof v === 'boolean' || typeof v === 'bigint' || (typeof v === 'number' && !Number.isNaN(v));
+    if (where.length === 1 && plain(where[0]) && where[0].operator === '=' && scalar(where[0].value)) {
+      const index = table.indexes.get(where[0].column);
+      if (index && !index.isUnique) return { kind: 'index', index, clause: where[0] };
+    }
+    const pkColumn = table.columns.find(c => c.name === table.primaryKeyCol);
+    const numeric = !!pkColumn && NUMERIC_TYPES.has(pkColumn.type.toUpperCase());
+    // Keys are compared as they are, so the value must be of the keys' own type
+    const range = (w: WhereClause) => plain(w) && w.column === table.primaryKeyCol && ['<', '<=', '>', '>='].includes(w.operator) && (numeric ? typeof w.value === 'number' && !Number.isNaN(w.value) : typeof w.value === 'string');
+    if (where.length > 0 && where.every(range)) return { kind: 'keys' };
+    return null;
+  }
+
+  /** The number of rows a WHERE matches, counted from an index or the keys; null when rows have to be read */
+  private async countByIndex(table: TableSchema, where: WhereClause[]): Promise<number | null> {
+    const plan = this.countPlan(table, where);
+    if (!plan) return null;
+    let n = 0;
+    if (plan.kind === 'index') {
+      const part = indexValuePart(this.coerce(table, plan.index.column, plan.clause.value), plan.index.sortable);
+      // Very long values are stored hashed: equal hashes do not prove equal values
+      if (part.startsWith('h')) return null;
+      const prefix = part + '\u0000';
+      for await (const entry of plan.index.btree.scan(prefix, undefined, { keysOnly: true })) {
+        if (typeof entry.key !== 'string' || !entry.key.startsWith(prefix)) break;
+        n++;
+      }
+      return n;
+    }
+    let lower: BTreeKey | undefined;
+    let upper: BTreeKey | undefined;
+    for (const w of where) {
+      const v = w.value as BTreeKey;
+      if ((w.operator === '>' || w.operator === '>=') && (lower === undefined || v > lower)) lower = v;
+      if ((w.operator === '<' || w.operator === '<=') && (upper === undefined || v < upper)) upper = v;
+    }
+    // The scan includes its bounds and may pass keys of another type: every key is checked the way a row would be
+    const holds = (key: BTreeKey, w: WhereClause) => (w.operator === '>' ? key > w.value : w.operator === '>=' ? key >= w.value : w.operator === '<' ? key < w.value : key <= w.value);
+    for await (const entry of table.btree.scan(lower, upper, { keysOnly: true })) {
+      if (where.every(w => holds(entry.key, w))) n++;
+    }
+    return n;
   }
 
   /** Result column an ORDER BY term refers to: an alias, a selected expression, or a selected column */
@@ -719,12 +867,11 @@ export class QueryExecutor {
    * a value (not in the index), or an older index whose entries do not sort numbers.
    */
   private async orderedByIndex(table: TableSchema, where: WhereClause[], order: { column: string; direction: 'ASC' | 'DESC' }, wanted: number, visible: (row: Row) => boolean): Promise<Row[] | null> {
-    if (wanted === Infinity) return null;
-    const index = table.indexes.get(order.column);
-    if (!index || (!index.isUnique && !index.sortable)) return null;
-    const lookup = where.some(w => !w.isJsonExtract && !w.expr && !w.valueExpr && w.operator === '=' && !nullish(w.value) && (w.column === table.primaryKeyCol || table.indexes.has(w.column)));
-    if (lookup) return null;
-    if ((await index.btree.count()) !== (await table.btree.count())) return null;
+    const index = await this.orderIndex(table, where, order, wanted);
+    if (!index) return null;
+    // Rows without a value are not in the index. They sort first, so going down they come last:
+    // the walk is right as long as it finds enough rows before it runs out
+    const partial = (await index.btree.count()) !== (await table.btree.count());
 
     const rows: Row[] = [];
     if (wanted <= 0) return rows;
@@ -732,6 +879,8 @@ export class QueryExecutor {
     try {
       for await (const entry of entries) {
         if (!index.isUnique && typeof entry.key === 'string' && entry.key.startsWith('h')) throw UNORDERED;
+        // With rows missing from the index, only plain numbers and text are known to be in ORDER BY order
+        if (partial && (typeof entry.key !== 'string' || (entry.key[0] !== 'N' && entry.key[0] !== 's'))) throw UNORDERED;
         const pk = index.isUnique ? this.decodeUniquePk(table, entry.value) : RecordCodec.decode(entry.value)[0];
         if (typeof pk !== 'number' && typeof pk !== 'string') continue;
         const raw = await table.btree.get(pk);
@@ -745,11 +894,58 @@ export class QueryExecutor {
       if (err === UNORDERED) return null;
       throw err;
     }
+    // Ran out of index entries: the rows without a value are still missing, so sort the usual way
+    if (partial && rows.length < wanted) return null;
     return rows;
+  }
+
+  /** The index an ORDER BY ... LIMIT can be read from in order, if any (see orderedByIndex) */
+  private async orderIndex(table: TableSchema, where: WhereClause[], order: { column: string; direction: 'ASC' | 'DESC' }, wanted: number): Promise<TableIndex | null> {
+    if (wanted === Infinity) return null;
+    const index = table.indexes.get(order.column);
+    if (!index || (!index.isUnique && !index.sortable)) return null;
+    // Values other than numbers and text (booleans, very long text, JSON) are not stored in ORDER BY order
+    if (!(await this.engine.indexInOrder(index))) return null;
+    const lookup = where.some(w => !w.isJsonExtract && !w.expr && !w.valueExpr && w.operator === '=' && !nullish(w.value) && (w.column === table.primaryKeyCol || table.indexes.has(w.column)));
+    if (lookup) return null;
+    if ((await index.btree.count()) !== (await table.btree.count())) {
+      // Going up, the rows without a value would have to come first; a unique index also leaves out other values
+      if (order.direction !== 'DESC' || index.isUnique) return null;
+    }
+    return index;
+  }
+
+  /** UPDATE with expressions as values, a condition beyond the simple form and/or RETURNING */
+  private async executeUpdateGeneral(table: TableSchema, stmt: UpdateStatement, params: any[], securityContext: any): Promise<QueryResult> {
+    const scope = this.engine.rowScope([{ alias: table.name, table }], params, securityContext);
+    const assignments: { column: string; value: (rows: (Row | null)[]) => Promise<any> }[] = [];
+    for (const a of stmt.assignments ?? []) {
+      if (!table.columns.some(c => c.name === a.column)) throw new Error(`Column "${a.column}" does not exist in "${table.name}"`);
+      assignments.push({ column: a.column, value: await scope.expr(a.expr) });
+    }
+    const returning = stmt.returning ? await this.returningFor(table, stmt.returning, params, securityContext) : null;
+
+    // Rows the condition matches, among those the caller may see; all collected before any is changed
+    const rows = await this.engine.matchRows(table, stmt.whereExpr, params, securityContext);
+    const pairs: { row: Row; updated: Row }[] = [];
+    for (const row of rows) {
+      if (!this.rls.authorize(table.name, 'UPDATE', securityContext, row)) {
+        throw new Error(`RLS violation: Unauthorized to UPDATE table "${table.name}"`);
+      }
+      const updated: Row = { ...row };
+      // Every value is worked out from the row as it was
+      for (const a of assignments) updated[a.column] = await a.value([row]);
+      pairs.push({ row, updated });
+    }
+    await this.applyUpdates(table, pairs, assignments.map(a => a.column));
+    const out: Row[] = [];
+    if (returning) for (const pair of pairs) out.push(await returning(pair.updated));
+    return { rows: out, rowCount: pairs.length };
   }
 
   private async executeUpdate(stmt: UpdateStatement, params: any[], securityContext?: any): Promise<QueryResult> {
     const table = this.requireTable(stmt.tableName);
+    if (stmt.assignments) return this.executeUpdateGeneral(table, stmt, params, securityContext);
 
     let paramIdx = 0;
     const resolvedSet: Record<string, any> = {};
@@ -772,7 +968,7 @@ export class QueryExecutor {
 
     // Collect matches first: mutating the B+ Tree while scanning it is unsafe
     const matches: Row[] = [];
-    for await (const row of this.rowSource(table, where, 'ASC').rows) {
+    for await (const row of (await this.rowSource(table, where, 'ASC')).rows) {
       if (matchesWhere(row, where)) {
         if (!this.rls.authorize(table.name, 'UPDATE', securityContext, row)) {
           throw new Error(`RLS violation: Unauthorized to UPDATE table "${table.name}"`);
@@ -845,19 +1041,33 @@ export class QueryExecutor {
 
   private async executeDelete(stmt: DeleteStatement, params: any[], securityContext?: any): Promise<QueryResult> {
     const table = this.requireTable(stmt.tableName);
-    const where = this.bindWhere(stmt.where, params, 0).where;
+    // The general form: a condition beyond simple comparisons, and/or RETURNING
+    const general = stmt.whereExpr !== undefined || stmt.returning !== undefined;
+    const returning = stmt.returning ? await this.returningFor(table, stmt.returning, params, securityContext) : null;
 
     const toDelete: Row[] = [];
-    for await (const row of this.rowSource(table, where, 'ASC').rows) {
-      if (matchesWhere(row, where)) {
+    if (general) {
+      // Rows the condition matches, among those the caller may see
+      for (const row of await this.engine.matchRows(table, stmt.whereExpr, params, securityContext)) {
         if (!this.rls.authorize(table.name, 'DELETE', securityContext, row)) {
           throw new Error(`RLS violation: Unauthorized to DELETE from table "${table.name}"`);
         }
         toDelete.push(row);
       }
+    } else {
+      const where = this.bindWhere(stmt.where, params, 0).where;
+      for await (const row of (await this.rowSource(table, where, 'ASC')).rows) {
+        if (matchesWhere(row, where)) {
+          if (!this.rls.authorize(table.name, 'DELETE', securityContext, row)) {
+            throw new Error(`RLS violation: Unauthorized to DELETE from table "${table.name}"`);
+          }
+          toDelete.push(row);
+        }
+      }
     }
 
     let deletedCount = 0;
+    const out: Row[] = [];
     for (const row of toDelete) {
       const pk = row[table.primaryKeyCol];
       if (await table.btree.delete(pk)) {
@@ -866,16 +1076,75 @@ export class QueryExecutor {
         }
         await this.notify(table, row, null);
         deletedCount++;
+        if (returning) out.push(await returning(row));
       }
     }
 
-    return { rows: [], rowCount: deletedCount };
+    return { rows: out, rowCount: deletedCount };
   }
 
   private async executeDropTable(stmt: any): Promise<QueryResult> {
     const success = await this.catalog.dropTable(stmt.tableName);
     if (!success && !stmt.ifExists) {
+      if (this.catalog.getView(stmt.tableName)) throw new Error(`"${stmt.tableName}" is a view: use DROP VIEW`);
       throw new Error(`Table "${stmt.tableName}" does not exist`);
+    }
+    return { rows: [], rowCount: 0 };
+  }
+
+  // ---------- Views ----------
+
+  private async executeCreateView(stmt: CreateViewStatement): Promise<QueryResult> {
+    const name = stmt.viewName;
+    if (this.catalog.getView(name)) {
+      if (stmt.ifNotExists) return { rows: [], rowCount: 0 };
+      throw new Error(`View "${name}" already exists`);
+    }
+    if (this.catalog.getTable(name)) throw new Error(`"${name}" is already the name of a table`);
+    if (isInternalName(name)) throw new Error(`"${name}" cannot be a view: names starting with ${INTERNAL_PREFIXES.join(', ')} are kept for Antopus itself`);
+    // The SELECT must work now: its tables and columns exist, and it names each result column once
+    const columns = await this.engine.columnsOf(stmt.query);
+    if (stmt.columns && stmt.columns.length !== columns.length) {
+      throw new Error(`View "${name}" names ${stmt.columns.length} columns but its SELECT has ${columns.length}`);
+    }
+    await this.catalog.createView({ name, sql: stmt.sql, columns: stmt.columns });
+    return { rows: [], rowCount: 0 };
+  }
+
+  private async executeDropView(stmt: DropViewStatement): Promise<QueryResult> {
+    if (!(await this.catalog.dropView(stmt.viewName))) {
+      if (this.catalog.getTable(stmt.viewName)) throw new Error(`"${stmt.viewName}" is a table, not a view: use DROP TABLE`);
+      if (!stmt.ifExists) throw new Error(`View "${stmt.viewName}" does not exist`);
+    }
+    return { rows: [], rowCount: 0 };
+  }
+
+  // ---------- ALTER TABLE ----------
+
+  private async executeAlterTable(stmt: AlterTableStatement): Promise<QueryResult> {
+    const table = this.requireTable(stmt.tableName);
+    const name = table.name;
+    if (isInternalName(name)) throw new Error(`"${name}" is a table Antopus keeps for itself: it cannot be altered`);
+    const action = stmt.action;
+    // A search index that follows the table reads its rows by table and column name
+    const followed = (this.listeners.get(name)?.size ?? 0) > 0;
+
+    if (action.kind === 'ADD_COLUMN') {
+      const column = action.column;
+      if (column.isNotNull && (await table.btree.count()) > 0) {
+        throw new Error(`Cannot add NOT NULL column "${column.name}" to "${name}": its ${await table.btree.count()} rows would have no value for it. Add the column without NOT NULL and fill it`);
+      }
+      await this.catalog.addColumn(name, column);
+    } else if (action.kind === 'RENAME_COLUMN') {
+      if (followed) throw new Error(`Cannot rename a column of "${name}": a search index follows this table and reads its columns by name. Drop the search index first`);
+      await this.catalog.renameColumn(name, action.from, action.to);
+    } else {
+      const to = action.newName;
+      if (followed) throw new Error(`Cannot rename "${name}": a search index follows this table by name. Drop the search index first`);
+      if (isInternalName(to)) throw new Error(`"${to}" cannot be a table name: names starting with ${INTERNAL_PREFIXES.join(', ')} are kept for Antopus itself`);
+      await this.catalog.renameTable(name, to);
+      // Policies are found by table name: they move with the table
+      this.rls.renameTable(name, to);
     }
     return { rows: [], rowCount: 0 };
   }
@@ -907,24 +1176,51 @@ export class QueryExecutor {
   // ---------- Query planning ----------
 
   /**
-   * Cheapest way to find the rows a WHERE clause can match, in order of preference:
-   * primary-key lookup, unique index lookup, index prefix scan, primary-key range scan,
-   * full scan. Callers still re-check every row with matchesWhere.
+   * The lookup a WHERE clause allows, in order of preference: primary key, index (of several
+   * usable indexes the one expected to find the fewest rows), primary-key range, full scan.
    */
-  private rowSource(table: TableSchema, where: WhereClause[], direction: 'ASC' | 'DESC'): RowSource {
+  private async simpleAccess(table: TableSchema, where: WhereClause[]): Promise<{ kind: 'pk'; clause: WhereClause } | { kind: 'index'; index: TableIndex; clause: WhereClause } | { kind: 'range' } | { kind: 'scan' }> {
     const pk = table.primaryKeyCol;
     const usable = (w: WhereClause) => !w.isJsonExtract && !w.expr && !w.valueExpr && w.value !== null && w.value !== undefined;
 
     const pkEq = where.find(w => usable(w) && w.column === pk && w.operator === '=');
-    if (pkEq) {
-      const key = this.coerce(table, pk, pkEq.value);
+    if (pkEq) return { kind: 'pk', clause: pkEq };
+
+    const indexEqs = where.filter(w => usable(w) && w.operator === '=' && table.indexes.has(w.column));
+    if (indexEqs.length > 0) {
+      let best = indexEqs[0];
+      if (indexEqs.length > 1) {
+        // Table statistics decide: a unique index finds one row, others about (rows / different values)
+        let bestRows = await this.engine.estimateMatches(table.indexes.get(best.column)!);
+        for (const candidate of indexEqs.slice(1)) {
+          const rows = await this.engine.estimateMatches(table.indexes.get(candidate.column)!);
+          if (rows < bestRows) {
+            best = candidate;
+            bestRows = rows;
+          }
+        }
+      }
+      return { kind: 'index', index: table.indexes.get(best.column)!, clause: best };
+    }
+    const ranged = where.some(w => usable(w) && w.column === pk && ['<', '<=', '>', '>='].includes(w.operator) && ['number', 'string'].includes(typeof this.coerce(table, pk, w.value)));
+    return { kind: ranged ? 'range' : 'scan' };
+  }
+
+  /**
+   * Cheapest way to find the rows a WHERE clause can match (see simpleAccess). Callers still
+   * re-check every row with matchesWhere.
+   */
+  private async rowSource(table: TableSchema, where: WhereClause[], direction: 'ASC' | 'DESC'): Promise<RowSource> {
+    const pk = table.primaryKeyCol;
+    const usable = (w: WhereClause) => !w.isJsonExtract && !w.expr && !w.valueExpr && w.value !== null && w.value !== undefined;
+
+    const access = await this.simpleAccess(table, where);
+    if (access.kind === 'pk') {
+      const key = this.coerce(table, pk, access.clause.value);
       return { pkOrdered: true, rows: this.lookupRows(table, [key]) };
     }
-
-    const indexEq = where.find(w => usable(w) && w.operator === '=' && table.indexes.has(w.column));
-    if (indexEq) {
-      const index = table.indexes.get(indexEq.column)!;
-      return { pkOrdered: index.isUnique, rows: this.indexRows(table, index, indexEq.value) };
+    if (access.kind === 'index') {
+      return { pkOrdered: access.index.isUnique, rows: this.indexRows(table, access.index, access.clause.value) };
     }
 
     // Primary-key range: narrow the scan to [lower, upper]; strictness is re-checked per row
@@ -1044,6 +1340,7 @@ export class QueryExecutor {
   private requireTable(name: string): TableSchema {
     const table = this.catalog.getTable(name);
     if (!table) {
+      if (this.catalog.getView(name)) throw new Error(`"${name}" is a view: views can be read with SELECT but not changed`);
       throw new Error(`Table "${name}" does not exist`);
     }
     return table;
@@ -1097,7 +1394,8 @@ export class QueryExecutor {
     const values = RecordCodec.decode(buffer);
     const row: Row = {};
     for (let i = 0; i < table.columns.length; i++) {
-      row[table.columns[i].name] = values[i];
+      // Rows written before a column was added have no value for it: that reads as NULL
+      row[table.columns[i].name] = i < values.length ? values[i] : null;
     }
     return row;
   }

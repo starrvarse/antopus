@@ -5,7 +5,9 @@ import { RecordCodec } from './storage/record.js';
 import { BufferPoolManager, DEFAULT_BUFFER_POOL_PAGES } from './storage/buffer_pool.js';
 import { Catalog, TableSchema } from './engine/catalog.js';
 import { QueryExecutor, QueryResult } from './engine/executor.js';
-import { SQLParser } from './parser/sql.js';
+import { ASTStatement, SQLParser } from './parser/sql.js';
+import type { SqlLimits } from './engine/query.js';
+import type { ViewDef } from './engine/catalog.js';
 import { RLSEngine, SecurityAction, PolicyPredicate } from './rls/rls.js';
 import { Collection } from './collection/collection.js';
 import { FileWal, LogChanges, MemoryLog, PageLog, StaleReadError, SyncMode, installLockExitHook } from './wal/wal.js';
@@ -78,7 +80,26 @@ export interface AntopusOptions {
    * warning says so once), or, for a database that is not encrypted, from an automatic key file.
    */
   fieldKey?: KeyInput;
+  /**
+   * Bounds that stop one SQL statement from running forever or filling the memory:
+   * `recursion` (steps of a WITH RECURSIVE query, default 10 000), `recursiveRows` (rows such a
+   * query may produce, default 1 000 000) and `joinRows` (row combinations the joins of one
+   * statement may look at, default 10 000 000). A statement that passes one fails with an error
+   * that names it.
+   */
+  limits?: Partial<SqlLimits>;
+  /**
+   * How many parsed SQL statements are kept for reuse, by their text (default 500; 0 turns the
+   * cache off). A repeated statement is then not parsed again. Only the parsed text is kept,
+   * never anything about tables, so the cache needs no care when the schema changes.
+   */
+  statementCacheSize?: number;
 }
+
+/** Statements longer than this are parsed every time rather than kept (bounds the cache's memory) */
+const MAX_CACHED_SQL_LENGTH = 16 * 1024;
+/** Kinds of statement whose parsed form is never changed by running it, so it can be reused */
+const REUSABLE_STATEMENTS: ReadonlySet<ASTStatement['type']> = new Set(['SELECT', 'QUERY', 'INSERT', 'UPDATE', 'DELETE', 'EXPLAIN']);
 
 /** @internal Lets compact() give the rewritten file the identity (file id and data key) of the old one */
 const ADOPT = Symbol('antopus.adopt');
@@ -148,6 +169,9 @@ export class Antopus {
   /** Opening failed: close() then leaves every file as it is */
   private initFailed = false;
   private fieldKeyOption: KeyInput | undefined;
+  /** Parsed statements by SQL text, least recently used first */
+  private statements = new Map<string, ASTStatement>();
+  private statementCacheSize: number;
   private fieldKeysPromise: Promise<FieldKeys> | null = null;
   public readonly path: string;
   public readonly initPromise: Promise<void>;
@@ -164,6 +188,13 @@ export class Antopus {
     let key: ParsedKey | null = !inMemory && opts.encryptionKey !== undefined ? parseKey(opts.encryptionKey, 'encryptionKey') : null;
     if (opts.fieldKey !== undefined) parseKey(opts.fieldKey, 'fieldKey');
     this.fieldKeyOption = opts.fieldKey;
+    const cacheSize = opts.statementCacheSize ?? 500;
+    if (!Number.isInteger(cacheSize) || cacheSize < 0) throw new Error(`statementCacheSize must be a whole number that is not negative, got ${cacheSize}`);
+    this.statementCacheSize = cacheSize;
+    for (const [name, value] of Object.entries(opts.limits ?? {})) {
+      if (!['recursion', 'recursiveRows', 'joinRows'].includes(name)) throw new Error(`Unknown limit "${name}" (limits are recursion, recursiveRows and joinRows)`);
+      if (typeof value !== 'number' || !(value >= 1)) throw new Error(`limits.${name} must be a number of at least 1, got ${value}`);
+    }
     const wantEncryption = !inMemory && (key !== null || opts.encryption === true);
     const adopt = (opts as { [ADOPT]?: { fileId: Buffer; dataKey: Buffer } })[ADOPT];
     // The default file was called default.db before 0.3.0; it is renamed on first use
@@ -205,7 +236,7 @@ export class Antopus {
     // Statements wait for initialization (so search indexes are listening before any write) and
     // first pick up what other processes changed
     const ready = () => this.sync();
-    this.executor = new QueryExecutor(catalog, this.rls, ready, txm, fn => this.consistentRead(fn));
+    this.executor = new QueryExecutor(catalog, this.rls, ready, txm, fn => this.consistentRead(fn), opts.limits);
     this.parser = new SQLParser();
     const search = new SearchEngine(catalog, this.executor, ready, txm);
     this.search = search;
@@ -638,9 +669,55 @@ export class Antopus {
       .filter(s => s.length > 0);
 
     for (const stmtSql of statements) {
-      const ast = this.parser.parse(stmtSql);
-      await this.executor.execute(ast, [], securityContext);
+      await this.executor.execute(this.parse(stmtSql), [], securityContext);
     }
+  }
+
+  /**
+   * The parsed form of a statement, from the statement cache when its text was seen before.
+   * What is cached is only the parse of the text: tables, columns and indexes are looked up
+   * each time a statement runs, so a schema change (here or in another process) cannot leave a
+   * stale plan behind.
+   */
+  private parse(sql: string): ASTStatement {
+    const cached = this.statements.get(sql);
+    if (cached) {
+      // Used again: move to the young end
+      this.statements.delete(sql);
+      this.statements.set(sql, cached);
+      return cached;
+    }
+    const ast = this.parser.parse(sql);
+    if (this.statementCacheSize > 0 && sql.length <= MAX_CACHED_SQL_LENGTH && REUSABLE_STATEMENTS.has(ast.type)) {
+      if (this.statements.size >= this.statementCacheSize) {
+        this.statements.delete(this.statements.keys().next().value as string);
+      }
+      this.statements.set(sql, ast);
+    }
+    return ast;
+  }
+
+  /**
+   * Prepare a statement once and run it many times with different parameters:
+   *
+   * ```ts
+   * const byEmail = db.prepare('SELECT * FROM users WHERE email = ?');
+   * const user = await byEmail.get(['ada@x.io']);    // first row, or undefined
+   * const rows = await byEmail.all(['ada@x.io']);    // every row
+   * await db.prepare('UPDATE users SET name = ? WHERE id = ?').run(['Ada', 1]);   // { rowCount, ... }
+   * ```
+   *
+   * The SQL is checked now (a syntax error is thrown here); tables and columns are looked up on
+   * every run, so a prepared statement keeps working after ALTER TABLE, and fails with a clear
+   * error if its table was dropped.
+   */
+  prepare<T = Record<string, any>>(sql: string, securityContext?: any): PreparedStatement<T> {
+    const ast = this.parser.parse(sql);
+    // Statements that create things are parsed afresh on each run (running them changes their parsed form)
+    const reusable = REUSABLE_STATEMENTS.has(ast.type) ? ast : null;
+    // A context given here is fixed (ScopedDB.prepare); without one, each run may pass its own
+    const bound = securityContext !== undefined;
+    return new PreparedStatement<T>(sql, (params, context) => this.executor.execute(reusable ?? this.parser.parse(sql), params, bound ? securityContext : context) as Promise<QueryResult<T>>);
   }
 
   /**
@@ -651,8 +728,7 @@ export class Antopus {
     params: any[] = [],
     securityContext?: any
   ): Promise<QueryResult<T>> {
-    const ast = this.parser.parse(sql);
-    return this.executor.execute(ast, params, securityContext) as Promise<QueryResult<T>>;
+    return this.executor.execute(this.parse(sql), params, securityContext) as Promise<QueryResult<T>>;
   }
 
   /**
@@ -712,6 +788,12 @@ export class Antopus {
   async getTableSchema(name: string): Promise<TableSchema | undefined> {
     await this.sync();
     return this.catalog.getTable(name);
+  }
+
+  /** The views of the database (CREATE VIEW): name, the SELECT as written, and column names if the view gives its own */
+  async getViews(): Promise<ViewDef[]> {
+    await this.sync();
+    return this.catalog.listViews().map(v => ({ ...v }));
   }
 
   /**
@@ -929,6 +1011,8 @@ export class Antopus {
           target.nextAutoIncId = schema.nextAutoIncId;
         });
       }
+      // Views are stored text: they come along as they are
+      for (const view of src.catalog.listViews()) await dst.txm.transact(() => dst.catalog.createView(view));
 
       if (mode === 'decrypt' && from) {
         // Fields encrypted under a key derived from the database key would be lost with it:
@@ -1010,6 +1094,33 @@ export class Antopus {
 }
 
 /**
+ * A statement prepared with db.prepare(sql): parsed once, run as often as needed.
+ */
+export class PreparedStatement<T = Record<string, any>> {
+  /** @internal Made by Antopus.prepare */
+  constructor(
+    /** The SQL text */
+    public readonly sql: string,
+    private execute: (params: any[], securityContext?: any) => Promise<QueryResult<T>>
+  ) {}
+
+  /** Run the statement and return every row */
+  async all(params: any[] = [], securityContext?: any): Promise<T[]> {
+    return (await this.execute(params, securityContext)).rows;
+  }
+
+  /** Run the statement and return the first row, or undefined when there is none */
+  async get(params: any[] = [], securityContext?: any): Promise<T | undefined> {
+    return (await this.execute(params, securityContext)).rows[0];
+  }
+
+  /** Run the statement and return the full result: rows (also of RETURNING), rowCount, insertId */
+  run(params: any[] = [], securityContext?: any): Promise<QueryResult<T>> {
+    return this.execute(params, securityContext);
+  }
+}
+
+/**
  * Scoped Database Facade with Row-Level Security context pre-bound
  */
 export class ScopedDB {
@@ -1031,6 +1142,11 @@ export class ScopedDB {
 
   async exec(sql: string): Promise<void> {
     return this.db.exec(sql, this.context);
+  }
+
+  /** A prepared statement that runs with this context (see Antopus.prepare) */
+  prepare<T = Record<string, any>>(sql: string): PreparedStatement<T> {
+    return this.db.prepare<T>(sql, this.context);
   }
 
   /** Blob storage with storage policies checked against this context */
@@ -1062,6 +1178,8 @@ export * from './search/engine.js';
 export * from './search/analyzer.js';
 export * from './search/http.js';
 export type { SyncMode } from './wal/wal.js';
+export type { PlanRow, SqlLimits } from './engine/query.js';
+export type { ViewDef } from './engine/catalog.js';
 export { t, Field, Relation } from './orm/schema.js';
 export type * from './orm/schema.js';
 export { OrmError, ModelClient } from './orm/client.js';

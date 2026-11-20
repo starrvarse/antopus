@@ -30,8 +30,14 @@ export interface PageLog {
   committed(pageId: number): Uint8Array | null;
   /** Park a changed page of the running transaction */
   spill(pageId: number, data: Uint8Array): void;
-  /** Make the running transaction's changes durable: parked pages plus these */
-  commit(pages: { id: number; buffer: Uint8Array }[]): Promise<void>;
+  /**
+   * Make the running transaction's changes durable: parked pages plus these.
+   * @param deferSync in 'full' mode, do not sync to disk before returning: the caller waits for
+   *        whenDurable() instead, so commits that follow each other closely share one sync
+   */
+  commit(pages: { id: number; buffer: Uint8Array }[], deferSync?: boolean): Promise<void>;
+  /** Resolves once every commit made so far is as safe as the sync mode promises */
+  whenDurable?(): Promise<void>;
   /** Forget the running transaction's parked pages */
   discard(): void;
   /** True when it is time to copy committed pages into the database file */
@@ -39,6 +45,12 @@ export interface PageLog {
   /** Copy committed pages into the database file and empty the log */
   checkpoint(vfs: VFS, live: (pageId: number) => Uint8Array | null): Promise<void>;
   close(remove?: boolean): void;
+}
+
+interface SyncWaiter {
+  resolve: () => void;
+  reject: (err: Error) => void;
+  settled: boolean;
 }
 
 /** Log for in-memory databases: commits go straight into the memory "file" */
@@ -201,6 +213,11 @@ export class FileWal implements PageLog {
   /** Running authentication codes of transactions read from the log whose COMMIT is still to come */
   private pendingMacs = new Map<number, { mac: crypto.Hmac; records: number }>();
   private lingerTimer: NodeJS.Timeout | null = null;
+  /** 'full' mode: a commit was appended that no sync to disk has covered yet */
+  private unsynced = false;
+  /** Commits waiting for the next sync to start, and those the sync under way covers */
+  private syncQueue: SyncWaiter[] = [];
+  private syncing: SyncWaiter[] | null = null;
   /** After handing the lock to a waiting process, give it a moment before taking it back */
   private yieldUntil = 0;
 
@@ -646,6 +663,7 @@ export class FileWal implements PageLog {
     } catch {}
     const own = fs.fstatSync(this.fd);
     if (current && current.ino === own.ino && current.dev === own.dev) return false;
+    this.syncBeforeRelease();
     fs.closeSync(this.fd);
     this.fd = this.openLog();
     this.readHeader();
@@ -660,6 +678,7 @@ export class FileWal implements PageLog {
    */
   abandon(): void {
     if (this.closed) return;
+    this.syncBeforeRelease();
     this.closed = true;
     try {
       fs.closeSync(this.fd);
@@ -769,7 +788,7 @@ export class FileWal implements PageLog {
     this.parked.set(pageId, offset);
   }
 
-  async commit(pages: { id: number; buffer: Uint8Array }[]): Promise<void> {
+  async commit(pages: { id: number; buffer: Uint8Array }[], deferSync = false): Promise<void> {
     if (pages.length === 0 && this.parked.size === 0) {
       this.endTx();
       return;
@@ -792,7 +811,15 @@ export class FileWal implements PageLog {
     }
 
     const start = this.append(buf);
-    if (this.sync === 'full') fs.fsyncSync(this.fd);
+    if (this.sync === 'full') {
+      if (deferSync) {
+        // The caller waits for whenDurable() before it reports the commit as done
+        this.unsynced = true;
+      } else {
+        fs.fsyncSync(this.fd);
+        this.syncedNow();
+      }
+    }
     for (const [id, off] of this.parked) this.index.set(id, off);
     pages.forEach((page, i) => this.index.set(page.id, start + i * pageRecord));
     this.parked.clear();
@@ -800,6 +827,68 @@ export class FileWal implements PageLog {
     // Tell other processes there is something new
     this.commits = (this.commits + 1) >>> 0;
     this.writeHeader();
+  }
+
+  /**
+   * Group commit ('full' mode). Resolves once a sync to disk that STARTED after the last commit
+   * was appended has finished, so the commit is covered by it. While one sync is under way,
+   * later commits queue up and share the next one: writers that follow each other closely pay
+   * for one sync between them instead of one each.
+   */
+  whenDurable(): Promise<void> {
+    if (!this.unsynced || this.closed) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      this.syncQueue.push({ resolve, reject, settled: false });
+      if (!this.syncing) this.startSync();
+    });
+  }
+
+  private startSync(): void {
+    const batch = this.syncQueue;
+    this.syncQueue = [];
+    this.syncing = batch;
+    // Everything appended up to here is covered by this sync
+    this.unsynced = false;
+    fs.fsync(this.fd, err => {
+      if (this.syncing === batch) this.syncing = null;
+      for (const waiter of batch) {
+        if (waiter.settled) continue;
+        waiter.settled = true;
+        if (err) waiter.reject(new Error(`The commit was written to the log of "${this.dbPath}" but could not be synced to disk, so it may not survive a power loss: ${err.message}`));
+        else waiter.resolve();
+      }
+      if (this.syncQueue.length > 0 && !this.syncing && !this.closed) this.startSync();
+    });
+  }
+
+  /** A sync to disk just finished here (or the commits were copied into the synced database file): nobody has to wait any longer */
+  private syncedNow(): void {
+    this.unsynced = false;
+    const waiting = [...(this.syncing ?? []), ...this.syncQueue];
+    this.syncQueue = [];
+    for (const waiter of waiting) {
+      if (waiter.settled) continue;
+      waiter.settled = true;
+      waiter.resolve();
+    }
+  }
+
+  /** Before the log file is let go of: sync it for the commits still waiting, so none of them is told "done" without it */
+  private syncBeforeRelease(): void {
+    if (!this.unsynced && !this.syncing && this.syncQueue.length === 0) return;
+    try {
+      fs.fsyncSync(this.fd);
+      this.syncedNow();
+    } catch (err) {
+      const waiting = [...(this.syncing ?? []), ...this.syncQueue];
+      this.syncQueue = [];
+      this.unsynced = false;
+      for (const waiter of waiting) {
+        if (waiter.settled) continue;
+        waiter.settled = true;
+        waiter.reject(new Error(`The commit was written to the log of "${this.dbPath}" but could not be synced to disk: ${(err as Error).message}`));
+      }
+    }
   }
 
   discard(): void {
@@ -842,7 +931,11 @@ export class FileWal implements PageLog {
       this.gen = (this.gen + 1) >>> 0;
       this.writeHeader();
       // The log must be safely on disk before the database file is overwritten from it
-      if (durable) fs.fsyncSync(this.fd);
+      if (durable) {
+        fs.fsyncSync(this.fd);
+        // That sync covers every commit appended so far, also those still waiting for theirs
+        this.syncedNow();
+      }
       for (const id of ids) {
         await vfs.writePage(id, live(id) ?? checked.get(id) ?? this.readImage(this.index.get(id)!, id));
       }
@@ -899,6 +992,7 @@ export class FileWal implements PageLog {
     // Without the lock the connection list cannot be changed safely; the entry then goes stale
     if (remove && this.locked && this.registered) alone = this.unregister();
     else if (remove && this.locked) alone = this.connections().every(c => c === `${process.pid}:${this.token}`);
+    this.syncBeforeRelease();
     fs.closeSync(this.fd);
     if (remove && alone && this.index.size === 0) fs.rmSync(this.walPath, { force: true });
     liveTokens.delete(this.token);

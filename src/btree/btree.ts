@@ -232,6 +232,40 @@ export class BTree {
   }
 
   /**
+   * Look up several keys in one pass. The keys must be in key order (see compareKeys); a leaf
+   * is searched for every key that falls in it before the tree is walked down again, so keys
+   * that lie close together cost one descent between them.
+   */
+  getMany(keys: BTreeKey[]): Promise<(Uint8Array | null)[]> {
+    return this.exclusive(async () => {
+      const out: (Uint8Array | null)[] = new Array(keys.length).fill(null);
+      let leaf: Page | null = null;
+      // Highest key of the leaf at hand: a later key up to it can only be in this leaf
+      let last: BTreeKey | undefined;
+      try {
+        for (let k = 0; k < keys.length; k++) {
+          const key = keys[k];
+          if (!leaf || last === undefined || compareKeys(key, last) > 0) {
+            if (leaf) this.bpm.unpinPage(leaf.id);
+            leaf = null;
+            leaf = await this.findLeafPage(key);
+            last = undefined;
+            for (let i = leaf.itemCount - 1; i >= 0 && last === undefined; i--) {
+              const raw = leaf.getRecord(i);
+              if (raw) last = readKey(raw);
+            }
+          }
+          const idx = this.binarySearchLeaf(leaf, key);
+          if (idx.found) out[k] = await this.materialize(leaf.getRecord(idx.index)!);
+        }
+      } finally {
+        if (leaf) this.bpm.unpinPage(leaf.id);
+      }
+      return out;
+    });
+  }
+
+  /**
    * Insert key-value pair with unique constraint verification
    */
   insert(key: BTreeKey, value: Uint8Array, overwrite = false): Promise<void> {

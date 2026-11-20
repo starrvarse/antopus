@@ -100,6 +100,26 @@ export class RLSEngine {
     });
   }
 
+  /**
+   * A table was renamed: its policies apply under the new name too. Without this a rename
+   * would silently leave the table unprotected (policies are looked up by table name). They
+   * also stay under the old name: if the rename is rolled back the table is still protected,
+   * and a new table created under the old name starts out restricted rather than open.
+   */
+  renameTable(from: string, to: string): void {
+    const list = this.policies.get(from);
+    if (!list) return;
+    const target = this.policies.get(to) ?? [];
+    for (const policy of list) if (!target.includes(policy)) target.push(policy);
+    this.policies.set(to, target);
+  }
+
+  /** Whether any policy applies to this action on the table (then every row has to be checked) */
+  restricts(table: string, action: SecurityAction, context: unknown): boolean {
+    if (context === SYSTEM_CONTEXT) return false;
+    return (this.policies.get(table) ?? []).some(p => p.actions.includes(action));
+  }
+
   hasPolicies(table: string): boolean {
     const list = this.policies.get(table);
     return !!list && list.length > 0;

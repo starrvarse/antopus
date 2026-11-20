@@ -24,6 +24,25 @@ export interface TableSchema {
   indexes: Map<string, TableIndex>;
 }
 
+/** A stored SELECT that is read like a table (CREATE VIEW) */
+export interface ViewDef {
+  name: string;
+  /** The SELECT as it was written */
+  sql: string;
+  /** Names for the result columns, when the view gives its own */
+  columns?: string[];
+}
+
+interface PersistedViewMeta extends ViewDef {
+  kind: 'view';
+}
+
+/**
+ * Views live in the catalog tree next to the tables, under keys no table name can have (table
+ * names from SQL are words; this prefix starts with a control character).
+ */
+const VIEW_KEY_PREFIX = '\u0001view:';
+
 interface PersistedTableMeta {
   name: string;
   columns: ColumnDef[];
@@ -55,6 +74,7 @@ function fingerprint(schema: TableSchema): string {
 export class Catalog {
   private bpm: BufferPoolManager;
   private tables: Map<string, TableSchema> = new Map();
+  private views: Map<string, ViewDef> = new Map();
   private catalogBTree: BTree | null = null;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
@@ -135,25 +155,35 @@ export class Catalog {
       this.headerFlags = headerFlags(page0.buffer);
       this.bpm.unpinPage(page0.id);
       this.catalogBTree = new BTree(this.bpm, catRootPageId);
-      for (const meta of await this.readCatalog()) {
+      const stored = await this.readCatalog();
+      for (const meta of stored.tables) {
         this.tables.set(meta.name, this.fromMeta(meta));
         this.lastSavedMeta.set(meta.name, JSON.stringify(this.buildMeta(this.tables.get(meta.name)!)));
       }
+      for (const view of stored.views) this.views.set(view.name, view);
     }
 
     this.initialized = true;
   }
 
-  private async readCatalog(): Promise<PersistedTableMeta[]> {
-    const out: PersistedTableMeta[] = [];
+  private async readCatalog(): Promise<{ tables: PersistedTableMeta[]; views: ViewDef[] }> {
+    const tables: PersistedTableMeta[] = [];
+    const views: ViewDef[] = [];
     for await (const entry of this.catalogBTree!.scan()) {
       try {
-        out.push(JSON.parse(decoder.decode(entry.value)));
+        const meta = JSON.parse(decoder.decode(entry.value));
+        if (meta && meta.kind === 'view') {
+          if (typeof meta.name === 'string' && typeof meta.sql === 'string') {
+            views.push({ name: meta.name, sql: meta.sql, columns: Array.isArray(meta.columns) ? meta.columns.map(String) : undefined });
+          }
+        } else {
+          tables.push(meta);
+        }
       } catch (err) {
         console.error(`Failed to restore schema for table from catalog:`, err);
       }
     }
-    return out;
+    return { tables, views };
   }
 
   private fromMeta(meta: PersistedTableMeta): TableSchema {
@@ -186,6 +216,7 @@ export class Catalog {
     if (!this.initialized) {
       this.initPromise = null;
       this.tables.clear();
+      this.views.clear();
       this.lastSavedMeta.clear();
       return;
     }
@@ -198,12 +229,16 @@ export class Catalog {
       this.initPromise = null;
       this.catalogBTree = null;
       this.tables.clear();
+      this.views.clear();
       this.lastSavedMeta.clear();
       return;
     }
     this.catalogBTree = new BTree(this.bpm, root);
     this.lastFingerprint.clear();
-    const metas = await this.readCatalog();
+    const stored = await this.readCatalog();
+    const metas = stored.tables;
+    this.views.clear();
+    for (const view of stored.views) this.views.set(view.name, view);
     const seen = new Set<string>();
     for (const meta of metas) {
       seen.add(meta.name);
@@ -244,6 +279,9 @@ export class Catalog {
 
     if (this.tables.has(name)) {
       throw new Error(`Table "${name}" already exists`);
+    }
+    if (this.views.has(name)) {
+      throw new Error(`"${name}" is already the name of a view`);
     }
 
     // Determine PK column
@@ -319,9 +357,14 @@ export class Catalog {
 
   private async writeCatalogEntry(name: string, json: string): Promise<void> {
     if (!this.catalogBTree) return;
-    const rootBefore = this.catalogBTree.rootPageId;
-    await this.catalogBTree.insert(name, encoder.encode(json), true);
+    await this.putCatalogEntry(name, json);
     this.lastSavedMeta.set(name, json);
+  }
+
+  private async putCatalogEntry(key: string, json: string): Promise<void> {
+    if (!this.catalogBTree) return;
+    const rootBefore = this.catalogBTree.rootPageId;
+    await this.catalogBTree.insert(key, encoder.encode(json), true);
     if (this.catalogBTree.rootPageId !== rootBefore) {
       await this.writeCatalogRootPointer(this.catalogBTree.rootPageId);
     }
@@ -424,5 +467,105 @@ export class Catalog {
 
   listTables(): string[] {
     return Array.from(this.tables.keys());
+  }
+
+  // ---------- Views ----------
+
+  getView(name: string): ViewDef | undefined {
+    return this.views.get(name);
+  }
+
+  listViews(): ViewDef[] {
+    return [...this.views.values()];
+  }
+
+  async createView(view: ViewDef): Promise<void> {
+    await this.init();
+    if (this.tables.has(view.name)) throw new Error(`"${view.name}" is already the name of a table`);
+    if (this.views.has(view.name)) throw new Error(`View "${view.name}" already exists`);
+    const stored: PersistedViewMeta = { kind: 'view', name: view.name, sql: view.sql, columns: view.columns };
+    await this.putCatalogEntry(VIEW_KEY_PREFIX + view.name, JSON.stringify(stored));
+    this.views.set(view.name, { name: view.name, sql: view.sql, columns: view.columns });
+  }
+
+  async dropView(name: string): Promise<boolean> {
+    await this.init();
+    if (!this.views.delete(name)) return false;
+    await this.catalogBTree?.delete(VIEW_KEY_PREFIX + name);
+    return true;
+  }
+
+  // ---------- ALTER TABLE ----------
+
+  /** Add a column at the end. Rows written before it simply have no value there (read as NULL). */
+  async addColumn(tableName: string, column: ColumnDef): Promise<void> {
+    const schema = this.requireTable(tableName);
+    if (schema.columns.some(c => c.name === column.name)) throw new Error(`Column "${column.name}" already exists in "${tableName}"`);
+    schema.columns.push({ ...column });
+    if (column.isUnique) {
+      schema.indexes.set(column.name, { name: this.freeIndexName(`idx_${tableName}_${column.name}`), column: column.name, isUnique: true, btree: await BTree.create(this.bpm) });
+    }
+    await this.saveTableState(schema);
+  }
+
+  /**
+   * Rename a column. Rows hold their values by position, so no row is rewritten; the key and
+   * index definitions that name the column are updated with it.
+   */
+  async renameColumn(tableName: string, from: string, to: string): Promise<void> {
+    const schema = this.requireTable(tableName);
+    const column = schema.columns.find(c => c.name === from);
+    if (!column) throw new Error(`Column "${from}" does not exist in "${tableName}"`);
+    if (schema.columns.some(c => c.name === to)) throw new Error(`Column "${to}" already exists in "${tableName}"`);
+    column.name = to;
+    if (schema.primaryKeyCol === from) schema.primaryKeyCol = to;
+    if (schema.autoIncrementCol === from) schema.autoIncrementCol = to;
+    const index = schema.indexes.get(from);
+    if (index) {
+      // Keep the order of the indexes as it was
+      const entries = [...schema.indexes.entries()].map(([key, idx]) => [key === from ? to : key, idx] as const);
+      schema.indexes.clear();
+      for (const [key, idx] of entries) schema.indexes.set(key, idx);
+      index.column = to;
+      // Indexes with the automatic name follow the column, so "CREATE INDEX IF NOT EXISTS" and the ORM still find them
+      if (index.name === `idx_${tableName}_${from}`) index.name = this.freeIndexName(`idx_${tableName}_${to}`, index);
+    }
+    await this.saveTableState(schema);
+  }
+
+  /** Rename a table: same rows, indexes and counters under the new name */
+  async renameTable(from: string, to: string): Promise<void> {
+    const schema = this.requireTable(from);
+    if (this.tables.has(to)) throw new Error(`Table "${to}" already exists`);
+    if (this.views.has(to)) throw new Error(`"${to}" is already the name of a view`);
+    // Keep the order of the tables as it was
+    const entries = [...this.tables.entries()].map(([key, t]) => [key === from ? to : key, t] as const);
+    this.tables.clear();
+    for (const [key, t] of entries) this.tables.set(key, t);
+    schema.name = to;
+    for (const index of schema.indexes.values()) {
+      if (index.name === `idx_${from}_${index.column}`) index.name = this.freeIndexName(`idx_${to}_${index.column}`, index);
+    }
+    this.lastSavedMeta.delete(from);
+    this.lastFingerprint.delete(from);
+    await this.catalogBTree?.delete(from);
+    await this.saveTableState(schema);
+  }
+
+  private requireTable(name: string): TableSchema {
+    const schema = this.tables.get(name);
+    if (!schema) throw new Error(`Table "${name}" does not exist`);
+    return schema;
+  }
+
+  /** `wanted` if no other index has that name, else the name with a number added */
+  private freeIndexName(wanted: string, self?: TableIndex): string {
+    const taken = new Set<string>();
+    for (const table of this.tables.values()) {
+      for (const idx of table.indexes.values()) if (idx !== self) taken.add(idx.name);
+    }
+    let name = wanted;
+    for (let n = 2; taken.has(name); n++) name = `${wanted}_${n}`;
+    return name;
   }
 }

@@ -98,15 +98,16 @@ export class TransactionManager {
 
     const release = await this.lockAll();
     const tx = this.newTx(false);
+    let result: T;
+    let committed: { durable: Promise<void> | null };
     try {
-      const result = await this.als.run(tx, async () => {
+      result = await this.als.run(tx, async () => {
         const value = await fn();
         await this.prepareCommit(tx);
         return value;
       });
-      await this.bpm.commitPages();
+      committed = await this.commitPages();
       await this.maybeCheckpoint();
-      return result;
     } catch (err) {
       await this.rollbackTx();
       throw err;
@@ -114,6 +115,25 @@ export class TransactionManager {
       tx.done = true;
       release();
     }
+    // The next writer may start now; this one returns only once its commit is safely on disk
+    if (committed.durable) await committed.durable;
+    return result;
+  }
+
+  /**
+   * Write the transaction to the log. In 'full' sync mode the sync to disk is not waited for
+   * here: the promise that is returned resolves once a sync covers this commit, and the caller
+   * awaits it after giving up the write lock. Writers queued behind the lock then get their
+   * commits into the log while that sync runs, and share the next one (group commit). A commit
+   * is never reported as done before a sync that covers it has finished.
+   */
+  private async commitPages(): Promise<{ durable: Promise<void> | null }> {
+    await this.bpm.commitPages(true);
+    const durable = this.bpm.whenDurable();
+    // If something else fails first, this error has nowhere to go; the failure is still reported through `durable` when awaited
+    durable?.catch(() => {});
+    // (Wrapped in an object: returning the promise itself would make the caller wait for it here, under the lock)
+    return { durable };
   }
 
   /** Run fn while no transaction is running (e.g. a checkpoint) */
@@ -139,9 +159,10 @@ export class TransactionManager {
   async commit(): Promise<void> {
     const tx = this.explicitTx;
     if (!tx) throw new Error('No transaction is open');
+    let committed: { durable: Promise<void> | null };
     try {
       await this.als.run(tx, () => this.prepareCommit(tx));
-      await this.bpm.commitPages();
+      committed = await this.commitPages();
       await this.maybeCheckpoint();
     } catch (err) {
       await this.rollbackTx();
@@ -149,6 +170,7 @@ export class TransactionManager {
     } finally {
       this.endExplicit(tx);
     }
+    if (committed.durable) await committed.durable;
   }
 
   /** SQL ROLLBACK */
