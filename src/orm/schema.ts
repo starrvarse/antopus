@@ -11,7 +11,7 @@
  */
 import type { AnalyzerSpec } from '../search/analyzer.js';
 
-export type ScalarKind = 'id' | 'uuid' | 'string' | 'text' | 'int' | 'float' | 'boolean' | 'date' | 'json' | 'enum' | 'bytes' | 'file';
+export type ScalarKind = 'id' | 'uuid' | 'string' | 'text' | 'int' | 'float' | 'boolean' | 'date' | 'json' | 'enum' | 'bytes' | 'file' | 'password';
 export type RelationKind = 'belongsTo' | 'hasMany' | 'hasOne' | 'manyToMany';
 export type OnDelete = 'cascade' | 'setNull' | 'restrict';
 
@@ -31,6 +31,8 @@ export interface FieldConfig {
   values?: readonly string[];
   /** file: storage bucket */
   bucket?: string;
+  /** The value is stored encrypted; `lookup` also stores a keyed fingerprint so equal values can be found */
+  encrypted?: { lookup: boolean };
 }
 
 /** A stored file (the content lives in blob storage) */
@@ -46,15 +48,16 @@ export interface FileRef {
 export type FileInput = Uint8Array | string | Blob | { data: Uint8Array | string | Blob; contentType?: string };
 
 /**
- * A column. Type parameters: value type, optional, has a default, is the primary key, is unique.
- * They only exist for type inference.
+ * A column. Type parameters: value type, optional, has a default, is the primary key, is unique,
+ * is write-only (passwords: can be set, is never returned). They only exist for type inference.
  */
-export class Field<T, Opt extends boolean = false, Def extends boolean = false, Pk extends boolean = false, Uniq extends boolean = false> {
+export class Field<T, Opt extends boolean = false, Def extends boolean = false, Pk extends boolean = false, Uniq extends boolean = false, WriteOnly extends boolean = false> {
   declare readonly __type: T;
   declare readonly __opt: Opt;
   declare readonly __def: Def;
   declare readonly __pk: Pk;
   declare readonly __uniq: Uniq;
+  declare readonly __writeOnly: WriteOnly;
 
   constructor(readonly config: FieldConfig) {}
 
@@ -63,28 +66,45 @@ export class Field<T, Opt extends boolean = false, Def extends boolean = false, 
   }
 
   /** May be null (and can be left out on create) */
-  optional(): Field<T, true, Def, Pk, Uniq> {
+  optional(): Field<T, true, Def, Pk, Uniq, WriteOnly> {
     return this.with({ optional: true });
   }
 
   /** Used when create() leaves the field out: a value, a function, or 'now' for dates */
-  default(value: T | (() => T) | (T extends Date ? 'now' : never)): Field<T, Opt, true, Pk, Uniq> {
+  default(value: T | (() => T) | (T extends Date ? 'now' : never)): Field<T, Opt, true, Pk, Uniq, WriteOnly> {
     return this.with({ hasDefault: true, default: value });
   }
 
   /** No two records may share a value (also indexed, and usable in findUnique) */
-  unique(): Field<T, Opt, Def, Pk, true> {
+  unique(): Field<T, Opt, Def, Pk, true, WriteOnly> {
     return this.with({ unique: true });
   }
 
   /** Index the field for fast lookups */
-  index(): Field<T, Opt, Def, Pk, Uniq> {
+  index(): Field<T, Opt, Def, Pk, Uniq, WriteOnly> {
     return this.with({ index: true });
   }
 
   /** Make the field full-text searchable with model.search() */
-  search(options: { type?: 'text' | 'keyword'; analyzer?: AnalyzerSpec } = {}): Field<T, Opt, Def, Pk, Uniq> {
+  search(options: { type?: 'text' | 'keyword'; analyzer?: AnalyzerSpec } = {}): Field<T, Opt, Def, Pk, Uniq, WriteOnly> {
     return this.with({ search: { type: options.type ?? 'text', analyzer: options.analyzer } });
+  }
+
+  /**
+   * Store the value encrypted (string, text and json fields): it cannot be read from the
+   * database file, from SQL, or by anyone without the field key (see the fieldKey option).
+   * Reads through the ORM return the plain value.
+   *
+   * An encrypted field cannot be searched, indexed or sorted by, and cannot be filtered on,
+   * with one exception: `{ lookup: true }` also stores a keyed fingerprint of the value, so
+   * `where: { field: value }` (exact match) works, and .unique() can be enforced. The price:
+   * someone who reads the stored fingerprints can tell which records hold the same value.
+   */
+  encrypted(options: { lookup?: boolean } = {}): Field<T, Opt, Def, Pk, Uniq, WriteOnly> {
+    if (this.config.kind !== 'string' && this.config.kind !== 'text' && this.config.kind !== 'json') {
+      throw new Error(`encrypted() is for string, text and json fields, not ${this.config.kind}`);
+    }
+    return this.with({ encrypted: { lookup: options.lookup === true } });
   }
 
   /** Dates: set to the current time on every create and update */
@@ -117,8 +137,8 @@ export class Relation<Target extends string, Kind extends RelationKind, Opt exte
   }
 }
 
-const field = <T, Pk extends boolean = false, Def extends boolean = false>(kind: ScalarKind, extra: Partial<FieldConfig> = {}) =>
-  new Field<T, false, Def, Pk>({ kind, optional: false, hasDefault: false, unique: false, index: false, updatedAt: false, ...extra });
+const field = <T, Pk extends boolean = false, Def extends boolean = false, WriteOnly extends boolean = false>(kind: ScalarKind, extra: Partial<FieldConfig> = {}) =>
+  new Field<T, false, Def, Pk, false, WriteOnly>({ kind, optional: false, hasDefault: false, unique: false, index: false, updatedAt: false, ...extra });
 
 /** Field and relation builders */
 export const t = {
@@ -140,6 +160,12 @@ export const t = {
   bytes: () => field<Uint8Array>('bytes'),
   /** A file kept in blob storage (bucket created automatically) */
   file: (bucket: string) => field<FileRef>('file', { bucket }),
+  /**
+   * A password: give the plain password on create and update, only its hash (scrypt, random
+   * salt) is stored. Write-only: it is never returned, cannot be selected or filtered on.
+   * Check one with `orm.user.verifyPassword(where, password)`.
+   */
+  password: () => field<string, false, false, true>('password'),
 
   /** This model points at one `model` record (adds a `<name>Id` foreign key) */
   belongsTo: <T extends string>(model: T, options: { onDelete?: OnDelete } = {}) =>
@@ -157,24 +183,29 @@ export const t = {
 
 // ---------- Type inference ----------
 
-type AnyField = Field<any, boolean, boolean, boolean, boolean>;
+type AnyField = Field<any, boolean, boolean, boolean, boolean, boolean>;
 type AnyRelation = Relation<string, RelationKind, boolean>;
 export type ModelDef = Record<string, AnyField | AnyRelation>;
 export type SchemaDef = Record<string, ModelDef>;
 
 type Simplify<T> = { [K in keyof T]: T[K] } & {};
 
-type ScalarKeys<M> = { [K in keyof M]: M[K] extends AnyField ? K : never }[keyof M] & string;
+/** Every column of a model */
+type InputScalarKeys<M> = { [K in keyof M]: M[K] extends AnyField ? K : never }[keyof M] & string;
+/** Columns that can be set but are never returned (passwords) */
+type WriteOnlyKeys<M> = { [K in keyof M]: M[K] extends Field<any, any, any, any, any, true> ? K : never }[keyof M] & string;
+/** Columns that are read back: everything except the write-only ones */
+type ScalarKeys<M> = Exclude<InputScalarKeys<M>, WriteOnlyKeys<M>>;
 type RelationKeys<M> = { [K in keyof M]: M[K] extends AnyRelation ? K : never }[keyof M] & string;
 type BelongsToKeys<M> = { [K in keyof M]: M[K] extends Relation<any, 'belongsTo', any> ? K : never }[keyof M] & string;
 type ToManyKeys<M> = { [K in keyof M]: M[K] extends Relation<any, 'hasMany' | 'manyToMany', any> ? K : never }[keyof M] & string;
-type PkKey<M> = { [K in keyof M]: M[K] extends Field<any, any, any, true, any> ? K : never }[keyof M] & string;
-type UniqueKeys<M> = { [K in keyof M]: M[K] extends Field<any, any, any, any, true> ? K : never }[keyof M] & string;
-type NumberKeys<M> = { [K in keyof M]: M[K] extends Field<number, any, any, any, any> ? K : never }[keyof M] & string;
+type PkKey<M> = { [K in keyof M]: M[K] extends Field<any, any, any, true, any, any> ? K : never }[keyof M] & string;
+type UniqueKeys<M> = { [K in keyof M]: M[K] extends Field<any, any, any, any, true, any> ? K : never }[keyof M] & string;
+type NumberKeys<M> = { [K in keyof M]: M[K] extends Field<number, any, any, any, any, any> ? K : never }[keyof M] & string;
 
-type ValueOf<F> = F extends Field<infer T, infer O, any, any, any> ? (O extends true ? T | null : T) : never;
+type ValueOf<F> = F extends Field<infer T, infer O, any, any, any, any> ? (O extends true ? T | null : T) : never;
 type TargetOf<R> = R extends Relation<infer T, any, any> ? T : never;
-type PkType<S, N> = N extends keyof S ? (S[N][PkKey<S[N]>] extends Field<infer T, any, any, any, any> ? T : never) : never;
+type PkType<S, N> = N extends keyof S ? (S[N][PkKey<S[N]>] extends Field<infer T, any, any, any, any, any> ? T : never) : never;
 type FkValue<S, R> = R extends Relation<infer T, 'belongsTo', infer O> ? (O extends true ? PkType<S, T> | null : PkType<S, T>) : never;
 
 /** A record's own columns (scalars and foreign keys) */
@@ -264,12 +295,12 @@ export type OrderBy<S extends SchemaDef, N extends keyof S> =
   | { [K in keyof Row<S, N>]?: 'asc' | 'desc' }
   | { [K in keyof Row<S, N>]?: 'asc' | 'desc' }[];
 
-type ScalarInput<F> = F extends Field<infer T, infer O, any, any, any>
+type ScalarInput<F> = F extends Field<infer T, infer O, any, any, any, any>
   ? (T extends Date ? Date | string | number : T extends FileRef ? FileInput : T) | (O extends true ? null : never)
   : never;
 
-type RequiredScalarKeys<M> = { [K in ScalarKeys<M>]: M[K] extends Field<any, false, false, any, any> ? K : never }[ScalarKeys<M>];
-type OptionalScalarKeys<M> = Exclude<ScalarKeys<M>, RequiredScalarKeys<M>>;
+type RequiredScalarKeys<M> = { [K in InputScalarKeys<M>]: M[K] extends Field<any, false, false, any, any, any> ? K : never }[InputScalarKeys<M>];
+type OptionalScalarKeys<M> = Exclude<InputScalarKeys<M>, RequiredScalarKeys<M>>;
 
 type ToOneCreate<S extends SchemaDef, T extends keyof S> = { connect?: WhereUnique<S, T>; create?: CreateData<S, T>; connectOrCreate?: { where: WhereUnique<S, T>; create: CreateData<S, T> } };
 type ToManyCreate<S extends SchemaDef, T extends keyof S> = {
@@ -290,7 +321,7 @@ export type CreateData<S extends SchemaDef, N extends keyof S> = Simplify<
 type NumberUpdate = number | { set?: number; increment?: number; decrement?: number; multiply?: number; divide?: number };
 
 export type UpdateData<S extends SchemaDef, N extends keyof S> = Simplify<
-  { [K in Exclude<ScalarKeys<S[N]>, PkKey<S[N]>>]?: K extends NumberKeys<S[N]> ? NumberUpdate | ScalarInput<S[N][K]> : ScalarInput<S[N][K]> } & {
+  { [K in Exclude<InputScalarKeys<S[N]>, PkKey<S[N]>>]?: K extends NumberKeys<S[N]> ? NumberUpdate | ScalarInput<S[N][K]> : ScalarInput<S[N][K]> } & {
     [K in BelongsToKeys<S[N]> as `${K}Id`]?: FkValue<S, S[N][K]>;
   } & {
     [K in RelationKeys<S[N]>]?: S[N][K] extends Relation<infer T, infer Kind, any>

@@ -25,3 +25,38 @@ async function probe() {
   type _8 = Expect<Equal<typeof g, { _count: number; _max: { id: number | null } }>>;
 }
 void probe;
+
+// Encrypted fields read back as their plain type; password fields can be written, never read
+const secure = new Antopus(':memory:').orm({
+  Account: {
+    id: t.id(),
+    email: t.string().unique(),
+    phone: t.string().encrypted({ lookup: true }).optional(),
+    card: t.json<{ number: string }>().encrypted(),
+    password: t.password(),
+    pin: t.password().optional(),
+  },
+});
+
+async function probeSecure() {
+  const a = await secure.account.create({ data: { email: 'a@x.io', card: { number: '4111' }, password: 'pw' } });
+  type A = typeof a;
+  type _1 = Expect<Equal<A, { id: number; email: string; phone: string | null; card: { number: string } }>>;
+  type _2 = Expect<Equal<'password' extends keyof A ? true : false, false>>;
+  await secure.account.update({ where: { id: 1 }, data: { password: 'new', pin: null, phone: '555' } });
+  await secure.account.findMany({ where: { phone: '555' } });
+  const ok: boolean = await secure.account.verifyPassword({ email: 'a@x.io' }, 'pw');
+  void ok;
+  // @ts-expect-error a password is required on create
+  await secure.account.create({ data: { email: 'a@x.io', card: { number: '4111' } } });
+  // @ts-expect-error a password is not a number
+  await secure.account.create({ data: { email: 'a@x.io', card: { number: '4111' }, password: 5 } });
+  // Selecting, filtering or sorting on a password is refused when the query runs (like any
+  // unknown field in select/where/orderBy, the types do not catch it); even if asked for, it
+  // is not in the result type
+  const picked = await secure.account.findMany({ select: { email: true, password: true } as { email: true } });
+  type _3 = Expect<Equal<(typeof picked)[number], { email: string }>>;
+  // @ts-expect-error the encrypted value keeps its type
+  await secure.account.create({ data: { email: 'a@x.io', card: { number: 4111 }, password: 'pw' } });
+}
+void probeSecure;

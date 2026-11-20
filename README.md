@@ -354,6 +354,53 @@ await db.refresh(); // happens automatically before every statement; call it to 
 
 ---
 
+## Encryption
+
+Two layers, independent of each other. Both use only `node:crypto` (AES-256-GCM, HKDF-SHA256, scrypt).
+
+### The whole database
+
+```ts
+const db = new Antopus({ path: './app.arifdb', encryptionKey: process.env.DB_KEY });
+```
+
+`encryptionKey` is a 32-byte key (a `Uint8Array`, 64 hex characters, or the base64 of 32 bytes) or any other string, which is taken as a passphrase and stretched with scrypt. Every page of the file and of its log is encrypted and authenticated; table names, column names, rows, indexes, documents, stored files and search indexes are all inside. Opening without the key fails with `EncryptionError` code `KEY_REQUIRED`, with another key `WRONG_KEY`; a page that was changed, moved or copied in from another file gives `TAMPERED` instead of data.
+
+```ts
+await Antopus.encrypt('./old.arifdb', key);   // convert an existing file (close it first)
+await Antopus.decrypt('./app.arifdb', key);   // and back
+await db.rekey(newKey);                        // change the key: instant, whatever the size
+await Antopus.compact('./app.arifdb', { encryptionKey: key });
+```
+
+`encryption: true` without a key makes a random key and keeps it in `<data folder>/keys/<id>.key`, readable by your user only. That protects a database file that is copied, backed up or leaked on its own. It does **not** protect against someone who can read your files on the same machine. Back the key file up: without it nobody can open the database.
+
+What stays visible without the key: that the file is an encrypted Antopus database, its size, when it changes, and (in the log) the numbers of the pages a transaction changed. What encryption does not do: it cannot notice a whole file (or a single page) being replaced by an older copy of itself, `Antopus.encrypt` deletes the old plain file without wiping the disk, and keys are in the memory of the running process. `:memory:` databases are never encrypted. The cost is roughly 10 microseconds for every page read from or written to disk.
+
+Studio and the command line take the key as `--key <key>` or, better, in the `ANTOPUS_KEY` environment variable.
+
+### Single fields, and passwords
+
+```ts
+const db = new Antopus({ path: './app.arifdb', fieldKey: process.env.FIELD_KEY });
+const orm = db.orm({
+  User: {
+    id: t.id(),
+    email: t.string().unique(),
+    phone: t.string().encrypted({ lookup: true }),   // encrypted, findable by exact match
+    notes: t.text().encrypted().optional(),          // encrypted, not findable
+    password: t.password(),                          // only a scrypt hash is stored
+  },
+});
+await orm.user.create({ data: { email: 'ada@x.io', phone: '+91 98765 43210', password: 'correct horse' } });
+await orm.user.findMany({ where: { phone: '+91 98765 43210' } });        // works (lookup)
+await orm.user.verifyPassword({ email: 'ada@x.io' }, 'correct horse');   // true
+```
+
+Encrypted fields come back as plain values through the ORM and are ciphertext everywhere else (SQL, the file, backups). They cannot be searched, indexed or sorted; with `lookup` they can be filtered by exact match, at the price that equal values are recognisable as equal to someone reading the database. Password fields are write-only: never returned, never filterable.
+
+Without `fieldKey`, the field key is derived from the database's encryption key (one secret for both layers; a warning says so once), or for an unencrypted database kept in an automatic key file. The functions are also exported for direct use: `encryptValue`, `decryptValue`, `blindIndex`, `hashPassword`, `verifyPassword`.
+
 ## Documents
 
 Schemaless JSON documents with MongoDB-style operators, on the same ACID engine:

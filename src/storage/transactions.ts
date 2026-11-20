@@ -46,6 +46,15 @@ export class TransactionManager {
     this.gate = gate;
   }
 
+  /**
+   * The database is closed: stop tracking its transactions. Node keeps every AsyncLocalStorage
+   * that was ever used in a process-wide list and copies its state into each new promise, so a
+   * program that opens and closes many databases would get slower with each one.
+   */
+  dispose(): void {
+    this.als.disable();
+  }
+
   /** Take the in-process lock, then the cross-process gate */
   private async lockAll(): Promise<() => void> {
     const release = await this.lock();

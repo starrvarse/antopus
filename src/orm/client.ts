@@ -5,6 +5,7 @@ import type { ColumnDef, WhereClause, BinaryOp, ASTStatement } from '../parser/s
 import type { BlobStorage, BlobFile } from '../blob/storage.js';
 import type { SearchEngine, SearchRequest, FieldMapping } from '../search/engine.js';
 import { SYSTEM_CONTEXT } from '../rls/rls.js';
+import { DUMMY_PASSWORD_HASH, FieldKeys, blindIndex, decryptValue, encryptValue, hashPassword, verifyPassword } from '../crypto/fields.js';
 import {
   Field, Relation, FieldConfig, FileRef, OnDelete, RelationKind, SchemaDef,
   AggregateArgs, AggregateResult, CreateData, FindManyArgs, FindUniqueArgs, GroupByArgs, GroupByResult,
@@ -30,6 +31,8 @@ export interface OrmHost {
   ready: () => Promise<void>;
   transaction<T>(fn: () => Promise<T>): Promise<T>;
   hasSelectPolicy(table: string): boolean;
+  /** Keys for encrypted fields (found or made on first use) */
+  fieldKeys(): Promise<FieldKeys>;
 }
 
 type RawRow = Record<string, any>;
@@ -37,7 +40,12 @@ type Ctx = unknown;
 
 interface FieldMeta extends FieldConfig {
   name: string;
+  /** Encrypted fields with lookup: the column that holds the keyed fingerprint of the value */
+  bidx?: string;
 }
+
+/** Suffix of the column holding the fingerprint (blind index) of an encrypted field */
+const BLIND_INDEX_SUFFIX = '__bidx';
 
 interface RelationMeta {
   name: string;
@@ -65,6 +73,8 @@ interface ModelMeta {
   /** Columns that must be unique (fields and hasOne foreign keys) */
   uniqueColumns: Set<string>;
   searchIndex: string | null;
+  /** Whether any field is stored encrypted (the field keys are then needed) */
+  hasEncrypted: boolean;
 }
 
 const MODEL_NAME = /^[A-Za-z][A-Za-z0-9_]{0,62}$/;
@@ -75,7 +85,7 @@ const MAX_IN_LOOKUPS = 500;
 
 const SQL_TYPES: Record<string, string> = {
   id: 'INTEGER', uuid: 'TEXT', string: 'TEXT', text: 'TEXT', enum: 'TEXT', int: 'INTEGER', float: 'REAL',
-  boolean: 'BOOLEAN', date: 'INTEGER', json: 'JSON', file: 'JSON', bytes: 'BLOB',
+  boolean: 'BOOLEAN', date: 'INTEGER', json: 'JSON', file: 'JSON', bytes: 'BLOB', password: 'TEXT',
 };
 
 // ---------- Schema analysis ----------
@@ -86,7 +96,7 @@ function analyze(schema: SchemaDef): Map<string, ModelMeta> {
     if (!MODEL_NAME.test(name)) throw new OrmError('SCHEMA', `Invalid model name "${name}" (letters, digits and _; starting with a letter)`);
     const meta: ModelMeta = {
       name, table: name, pk: '', pkKind: 'id', fields: new Map(), relations: new Map(), fks: new Map(),
-      incoming: [], uniqueColumns: new Set(), searchIndex: null,
+      incoming: [], uniqueColumns: new Set(), searchIndex: null, hasEncrypted: false,
     };
     for (const [key, value] of Object.entries(def)) {
       if (!FIELD_NAME.test(key)) throw new OrmError('SCHEMA', `Invalid field name "${name}.${key}"`);
@@ -96,6 +106,18 @@ function analyze(schema: SchemaDef): Map<string, ModelMeta> {
           if (meta.pk) throw new OrmError('SCHEMA', `Model ${name} has two primary keys (${meta.pk}, ${key})`);
           meta.pk = key;
           meta.pkKind = f.kind;
+        }
+        if (f.kind === 'password' && (f.unique || f.index || f.search || f.hasDefault || f.encrypted)) {
+          throw new OrmError('SCHEMA', `${name}.${key} is a password: it cannot be unique, indexed, searchable, encrypted or have a default (only its hash is stored)`);
+        }
+        if (f.encrypted) {
+          // Ciphertext is different for every write: an index or a search index over it would
+          // be useless, and one over the plain value would defeat the encryption
+          if (f.search) throw new OrmError('SCHEMA', `${name}.${key} is encrypted and cannot be searchable: remove .search() or .encrypted()`);
+          if (f.index) throw new OrmError('SCHEMA', `${name}.${key} is encrypted and cannot be indexed: use .encrypted({ lookup: true }) for exact-match lookups`);
+          if (f.unique && !f.encrypted.lookup) throw new OrmError('SCHEMA', `${name}.${key} is encrypted: .unique() needs .encrypted({ lookup: true })`);
+          if (f.encrypted.lookup) f.bidx = `${key}${BLIND_INDEX_SUFFIX}`;
+          meta.hasEncrypted = true;
         }
         if (f.unique) meta.uniqueColumns.add(key);
         meta.fields.set(key, f);
@@ -115,6 +137,11 @@ function analyze(schema: SchemaDef): Map<string, ModelMeta> {
       }
     }
     if (!meta.pk) throw new OrmError('SCHEMA', `Model ${name} needs a primary key: add id: t.id() or id: t.uuid()`);
+    for (const f of meta.fields.values()) {
+      if (f.bidx && (meta.fields.has(f.bidx) || meta.relations.has(f.bidx))) {
+        throw new OrmError('SCHEMA', `${name}.${f.name} with lookup needs the column ${f.bidx}, which is already a field`);
+      }
+    }
     for (const rel of meta.relations.values()) {
       if (rel.fk && meta.fields.has(rel.fk)) throw new OrmError('SCHEMA', `${name}.${rel.name} adds the column ${rel.fk}, which is already a field`);
       if (rel.fk) meta.fks.set(rel.fk, rel);
@@ -185,7 +212,9 @@ function toStorage(model: string, f: FieldMeta, value: unknown): unknown {
     return null;
   }
   const fail = (expected: string): never => {
-    throw new OrmError('VALIDATION', `Invalid value for ${where}: expected ${expected}, got ${JSON.stringify(value)}`);
+    // A secret never goes into an error message, not even a wrong one
+    const got = f.encrypted || f.kind === 'password' ? `a value of type ${typeof value}` : JSON.stringify(value);
+    throw new OrmError('VALIDATION', `Invalid value for ${where}: expected ${expected}, got ${got}`);
   };
   switch (f.kind) {
     case 'string':
@@ -215,6 +244,8 @@ function toStorage(model: string, f: FieldMeta, value: unknown): unknown {
       }
     case 'file':
       return value;
+    case 'password':
+      return typeof value === 'string' && value.length > 0 && value.length <= 1024 ? value : fail('a non-empty string of at most 1024 characters');
   }
 }
 
@@ -249,6 +280,8 @@ function translateDbError(err: unknown, meta: ModelMeta, table: TableSchema | un
   const unique = /Unique constraint violation: duplicate (?:value "(.*)" on index "([^"]*)"|key "(.*)")/.exec(message);
   if (unique) {
     const column = unique[2] ? [...(table?.indexes.values() ?? [])].find(i => i.name === unique[2])?.column ?? unique[2] : meta.pk;
+    const encrypted = [...meta.fields.values()].find(f => f.bidx === column);
+    if (encrypted) throw new OrmError('UNIQUE', `Unique constraint failed on ${meta.name}.${encrypted.name} (the value is taken)`);
     throw new OrmError('UNIQUE', `Unique constraint failed on ${meta.name}.${column} (value ${JSON.stringify(unique[1] ?? unique[3])} is taken)`);
   }
   throw err;
@@ -285,9 +318,13 @@ export class OrmEngine {
         type: SQL_TYPES[f.kind],
         ...(f.kind === 'id' || f.kind === 'uuid' ? { isPrimaryKey: true } : {}),
         ...(f.kind === 'id' ? { isAutoIncrement: true } : {}),
+        // An encrypted value is stored as text whatever the field's type
+        ...(f.encrypted ? { type: 'TEXT' } : {}),
         ...(!f.optional && f.kind !== 'file' && f.kind !== 'id' && f.kind !== 'uuid' ? { isNotNull: true } : {}),
-        ...(meta.uniqueColumns.has(f.name) ? { isUnique: true } : {}),
+        // Uniqueness of an encrypted field is enforced on its fingerprint column
+        ...(meta.uniqueColumns.has(f.name) && !f.encrypted ? { isUnique: true } : {}),
       });
+      if (f.bidx) columns.push({ name: f.bidx, type: 'TEXT', ...(meta.uniqueColumns.has(f.name) ? { isUnique: true } : {}) });
     }
     for (const rel of meta.fks.values()) {
       const target = this.model(rel.target);
@@ -325,7 +362,9 @@ export class OrmEngine {
       const wanted: { column: string; unique: boolean }[] = [];
       for (const f of meta.fields.values()) {
         if (f.name === meta.pk) continue;
-        if (meta.uniqueColumns.has(f.name)) wanted.push({ column: f.name, unique: true });
+        if (f.encrypted) {
+          if (f.bidx) wanted.push({ column: f.bidx, unique: meta.uniqueColumns.has(f.name) });
+        } else if (meta.uniqueColumns.has(f.name)) wanted.push({ column: f.name, unique: true });
         else if (f.index) wanted.push({ column: f.name, unique: false });
       }
       for (const rel of meta.fks.values()) wanted.push({ column: rel.fk!, unique: meta.uniqueColumns.has(rel.fk!) });
@@ -380,14 +419,106 @@ export class OrmEngine {
     await this.host.catalog.saveTableState(table);
     // Existing rows get the default of each new field that has one
     const fills = missing.map(c => meta.fields.get(c.name)).filter((f): f is FieldMeta => !!f && f.hasDefault && f.kind !== 'id' && f.kind !== 'uuid');
-    if (!fills.length || (await table.btree.count()) === 0) return;
+    // An encrypted field that only now gets lookup: existing values need their fingerprint
+    const lookups = [...meta.fields.values()].filter(f => f.bidx && missing.some(c => c.name === f.bidx) && !missing.some(c => c.name === f.name));
+    if ((!fills.length && !lookups.length) || (await table.btree.count()) === 0) return;
     const rows: RawRow[] = [];
     for await (const entry of table.btree.scan()) rows.push(this.host.executor.deserializeRow(table, entry.value));
     for (const row of rows) {
       const set: Record<string, unknown> = {};
-      for (const f of fills) set[f.name] = this.defaultValue(meta, f);
+      for (const f of fills) await this.seal(meta, f, this.defaultValue(meta, f), set);
+      for (const f of lookups) await this.seal(meta, f, await this.unseal(meta, f, row[f.name]), set);
       await this.updateRow(meta, row[meta.pk], set, SYSTEM_CONTEXT);
     }
+  }
+
+  // ---------- Encrypted fields and passwords ----------
+
+  /**
+   * Put a value (already validated, in storage form) into a row that is about to be written:
+   * encrypted fields as ciphertext plus their fingerprint, passwords as a hash, the rest as is.
+   */
+  private async seal(meta: ModelMeta, f: FieldMeta, value: unknown, out: RawRow): Promise<void> {
+    if (f.kind === 'password') {
+      out[f.name] = value === null || value === undefined ? null : await hashPassword(value as string);
+      return;
+    }
+    if (!f.encrypted) {
+      out[f.name] = value;
+      return;
+    }
+    if (value === null || value === undefined) {
+      out[f.name] = null;
+      if (f.bidx) out[f.bidx] = null;
+      return;
+    }
+    const keys = await this.host.fieldKeys();
+    const text = f.kind === 'json' ? JSON.stringify(value) : (value as string);
+    out[f.name] = encryptValue(keys, text, { table: meta.table, column: f.name });
+    if (f.bidx) out[f.bidx] = blindIndex(keys, text, { table: meta.table, column: f.name });
+  }
+
+  /** The plain value (in storage form) of an encrypted field read from a row */
+  private async unseal(meta: ModelMeta, f: FieldMeta, stored: unknown): Promise<unknown> {
+    if (stored === null || stored === undefined) return null;
+    const text = decryptValue(await this.host.fieldKeys(), stored as string, { table: meta.table, column: f.name });
+    return f.kind === 'json' ? JSON.parse(text) : text;
+  }
+
+  /** Field keys if this model needs them (so the synchronous parts of a query can use them) */
+  private async keysFor(meta: ModelMeta): Promise<FieldKeys | null> {
+    return meta.hasEncrypted ? this.host.fieldKeys() : null;
+  }
+
+  /**
+   * What a filter on an encrypted field looks for: the fingerprint of the value, or null for
+   * "is empty". Everything but an exact match is refused: the database cannot compare, sort or
+   * search what it cannot read.
+   */
+  private encryptedMatch(meta: ModelMeta, f: FieldMeta, cond: unknown, keys: FieldKeys): string | null {
+    const where = `${meta.name}.${f.name}`;
+    let value = cond;
+    if (isPlainObject(cond) && Object.keys(cond).length > 0 && Object.keys(cond).every(k => FILTER_KEYS.has(k))) {
+      if (Object.keys(cond).some(k => k !== 'equals')) {
+        throw new OrmError('VALIDATION', `${where} is encrypted: it can only be filtered by exact match ({ ${f.name}: value } or { equals: value }), not with ${Object.keys(cond).filter(k => k !== 'equals').join(', ')}`);
+      }
+      value = cond.equals;
+    }
+    if (value === null) return null;
+    if (!f.bidx) throw new OrmError('VALIDATION', `${where} is encrypted without lookup, so it cannot be filtered on. Declare it with .encrypted({ lookup: true }) to allow exact-match filters`);
+    const stored = toStorage(meta.name, f, value);
+    return blindIndex(keys, f.kind === 'json' ? JSON.stringify(stored) : (stored as string), { table: meta.table, column: f.name });
+  }
+
+  /** A where object with the values of secret fields left out, for error messages */
+  describe(meta: ModelMeta, where: unknown): string {
+    const redact = (m: ModelMeta, w: unknown): unknown => {
+      if (Array.isArray(w)) return w.map(x => redact(m, x));
+      if (!isPlainObject(w)) return w;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(w)) {
+        const f = m.fields.get(k);
+        const rel = m.relations.get(k);
+        if (f?.encrypted || f?.kind === 'password') out[k] = '[hidden]';
+        else if (rel && this.models.has(rel.target)) out[k] = redact(this.model(rel.target), v);
+        else if (k === 'AND' || k === 'OR' || k === 'NOT' || k === 'is' || k === 'isNot' || k === 'some' || k === 'every' || k === 'none') out[k] = redact(m, v);
+        else out[k] = v;
+      }
+      return out;
+    };
+    return JSON.stringify(redact(meta, where));
+  }
+
+  /** The name of a model's password field (the only one, unless `field` names one) */
+  passwordField(meta: ModelMeta, field?: string): FieldMeta {
+    const all = [...meta.fields.values()].filter(f => f.kind === 'password');
+    if (field !== undefined) {
+      const f = all.find(x => x.name === field);
+      if (!f) throw new OrmError('VALIDATION', `${meta.name}.${field} is not a password field`);
+      return f;
+    }
+    if (all.length === 1) return all[0];
+    throw new OrmError('VALIDATION', all.length === 0 ? `${meta.name} has no password field (declare one with t.password())` : `${meta.name} has several password fields; name the one to check`);
   }
 
   defaultValue(meta: ModelMeta, f: FieldMeta): unknown {
@@ -449,6 +580,7 @@ export class OrmEngine {
   async compileWhere(meta: ModelMeta, where: Record<string, any> | undefined, ctx: Ctx): Promise<(row: RawRow) => boolean> {
     if (!where) return () => true;
     if (!isPlainObject(where)) throw new OrmError('VALIDATION', `where must be an object`);
+    const keys = await this.keysFor(meta);
     const tests: ((row: RawRow) => boolean)[] = [];
     for (const [key, cond] of Object.entries(where)) {
       if (cond === undefined) continue;
@@ -463,6 +595,12 @@ export class OrmEngine {
         tests.push(row => !parts.some(p => p(row)));
       } else if (meta.relations.has(key)) {
         tests.push(await this.relationTest(meta, meta.relations.get(key)!, cond, ctx));
+      } else if (meta.fields.get(key)?.kind === 'password') {
+        throw new OrmError('VALIDATION', `${meta.name}.${key} is a password and cannot be used in a filter; check it with verifyPassword()`);
+      } else if (meta.fields.get(key)?.encrypted) {
+        const f = meta.fields.get(key)!;
+        const match = this.encryptedMatch(meta, f, cond, keys!);
+        tests.push(match === null ? row => row[f.name] === null || row[f.name] === undefined : row => row[f.bidx!] === match);
       } else if (meta.fields.has(key) || meta.fks.has(key)) {
         tests.push(this.scalarTest(meta.fields.get(key), key, cond));
       } else {
@@ -591,7 +729,7 @@ export class OrmEngine {
    * Conditions the executor can use to narrow its scan (primary key / index lookups and
    * ranges). Rows are still tested against the full filter afterwards.
    */
-  private pushdown(meta: ModelMeta, where: Record<string, any> | undefined): { clauses: WhereClause[]; params: unknown[]; inLookup?: { column: string; values: unknown[] }; exact: boolean } {
+  private pushdown(meta: ModelMeta, where: Record<string, any> | undefined, keys: FieldKeys | null): { clauses: WhereClause[]; params: unknown[]; inLookup?: { column: string; values: unknown[] }; exact: boolean } {
     const clauses: WhereClause[] = [];
     const params: unknown[] = [];
     let inLookup: { column: string; values: unknown[] } | undefined;
@@ -607,7 +745,20 @@ export class OrmEngine {
         }
         const f = meta.fields.get(k);
         const isColumn = !!f || meta.fks.has(k);
-        if (!isColumn || f?.kind === 'json' || f?.kind === 'bytes' || f?.kind === 'file') {
+        if (f?.encrypted && f.bidx && keys && f.kind !== 'password') {
+          // Exact match through the fingerprint index. Anything else was refused (or is
+          // tested) by compileWhere; a filter that would throw there is simply not used here
+          let match: string | null = null;
+          try {
+            match = this.encryptedMatch(meta, f, cond, keys);
+          } catch {}
+          if (match !== null) {
+            clauses.push({ column: f.bidx, operator: '=', value: '?' });
+            params.push(match);
+          } else exact = false;
+          continue;
+        }
+        if (!isColumn || f?.kind === 'json' || f?.kind === 'bytes' || f?.kind === 'file' || f?.kind === 'password' || f?.encrypted) {
           exact = false;
           continue;
         }
@@ -647,7 +798,7 @@ export class OrmEngine {
   /** Records matching a filter (row-level security applied with ctx), unsorted */
   async queryRows(meta: ModelMeta, where: Record<string, any> | undefined, ctx: Ctx, stream?: { take?: number; skip?: number; direction?: 'ASC' | 'DESC' }): Promise<RawRow[]> {
     const test = await this.compileWhere(meta, where, ctx);
-    const { clauses, params, inLookup, exact } = this.pushdown(meta, where);
+    const { clauses, params, inLookup, exact } = this.pushdown(meta, where, await this.keysFor(meta));
     let rows: RawRow[];
     if (inLookup) {
       const seen = new Set<string>();
@@ -679,17 +830,27 @@ export class OrmEngine {
     const orderBy = normalizeOrderBy(args.orderBy);
     for (const o of orderBy) {
       if (!meta.fields.has(o.field) && !meta.fks.has(o.field)) throw new OrmError('VALIDATION', `Cannot order ${meta.name} by "${o.field}"`);
+      this.refuseSecret(meta, o.field, 'ordered by');
     }
+    for (const field of (args.distinct as string[] | undefined) ?? []) this.refuseSecret(meta, field, 'used in distinct');
+    for (const field of Object.keys(isPlainObject(args.cursor) ? args.cursor : {})) this.refuseSecret(meta, field, 'used as a cursor');
     const take: number | undefined = args.take;
     const skip: number = args.skip ?? 0;
     const simple = !args.cursor && !args.distinct && (take === undefined || take >= 0) &&
       (orderBy.length === 0 || (orderBy.length === 1 && orderBy[0].field === meta.pk));
-    if (simple && this.pushdown(meta, args.where).exact) {
+    if (simple && this.pushdown(meta, args.where, await this.keysFor(meta)).exact) {
       // The executor walks the primary key in order and stops after `take` records
       const direction = orderBy[0]?.dir === 'desc' ? 'DESC' : 'ASC';
       return this.queryRows(meta, args.where, ctx, { take, skip, direction });
     }
     return paginate(meta, await this.queryRows(meta, args.where, ctx), { ...args, orderBy }, false);
+  }
+
+  /** Encrypted fields and passwords cannot be sorted, grouped or aggregated: the database cannot read them */
+  refuseSecret(meta: ModelMeta, field: string, what: string): void {
+    const f = meta.fields.get(field);
+    if (f?.encrypted) throw new OrmError('VALIDATION', `${meta.name}.${field} is encrypted and cannot be ${what}`);
+    if (f?.kind === 'password') throw new OrmError('VALIDATION', `${meta.name}.${field} is a password and cannot be ${what}`);
   }
 
   async findUniqueRow(meta: ModelMeta, where: Record<string, any>, ctx: Ctx): Promise<RawRow | null> {
@@ -732,12 +893,21 @@ export class OrmEngine {
   async shape(meta: ModelMeta, rows: RawRow[], args: { select?: Record<string, any>; include?: Record<string, any> }, ctx: Ctx): Promise<any[]> {
     const { select, include } = args;
     if (select && include) throw new OrmError('VALIDATION', 'Use select or include, not both');
-    const out = rows.map(row => {
+    const out: Record<string, unknown>[] = [];
+    for (const row of rows) {
       const obj: Record<string, unknown> = {};
-      for (const f of meta.fields.values()) if (!select || select[f.name]) obj[f.name] = fromStorage(f, row[f.name]);
+      for (const f of meta.fields.values()) {
+        if (f.kind === 'password') {
+          // Write-only: not even the hash leaves the database through the ORM
+          if (select?.[f.name]) throw new OrmError('VALIDATION', `${meta.name}.${f.name} is a password and is never returned; check it with verifyPassword()`);
+          continue;
+        }
+        if (select && !select[f.name]) continue;
+        obj[f.name] = f.encrypted ? await this.unseal(meta, f, row[f.name]) : fromStorage(f, row[f.name]);
+      }
       for (const fk of meta.fks.keys()) if (!select || select[fk]) obj[fk] = fromStorage(undefined, row[fk]);
-      return obj;
-    });
+      out.push(obj);
+    }
     const spec = select ?? include;
     if (!spec) return out;
     for (const [name, value] of Object.entries(spec)) {
@@ -833,10 +1003,10 @@ export class OrmEngine {
         else if (!f.optional) throw new OrmError('VALIDATION', `Missing required file ${meta.name}.${f.name}`);
         continue;
       }
-      if (value !== undefined && !f.updatedAt) row[f.name] = toStorage(meta.name, f, value);
+      if (value !== undefined && !f.updatedAt) await this.seal(meta, f, toStorage(meta.name, f, value), row);
       else if (f.kind === 'id') continue;
-      else if (f.hasDefault) row[f.name] = this.defaultValue(meta, f);
-      else if (f.optional) row[f.name] = null;
+      else if (f.hasDefault) await this.seal(meta, f, this.defaultValue(meta, f), row);
+      else if (f.optional) await this.seal(meta, f, null, row);
       else throw new OrmError('VALIDATION', `Missing required field ${meta.name}.${f.name}`);
     }
     for (const rel of meta.fks.values()) {
@@ -861,7 +1031,7 @@ export class OrmEngine {
       if (!isPlainObject(nested)) throw new OrmError('VALIDATION', `${meta.name}.${rel.name} needs connect, create or connectOrCreate`);
       if (nested.connect) {
         const found = await this.findUniqueRow(target, nested.connect, ctx);
-        if (!found) throw new OrmError('NOT_FOUND', `${meta.name}.${rel.name}: no ${target.name} matches ${JSON.stringify(nested.connect)}`);
+        if (!found) throw new OrmError('NOT_FOUND', `${meta.name}.${rel.name}: no ${target.name} matches ${this.describe(target, nested.connect)}`);
         return found[target.pk];
       }
       if (nested.connectOrCreate) {
@@ -892,7 +1062,7 @@ export class OrmEngine {
     const list = <T>(v: T | T[] | undefined): T[] => (v === undefined ? [] : Array.isArray(v) ? v : [v]);
     const find = async (where: any) => {
       const row = await this.findUniqueRow(target, where, ctx);
-      if (!row) throw new OrmError('NOT_FOUND', `${meta.name}.${rel.name}: no ${target.name} matches ${JSON.stringify(where)}`);
+      if (!row) throw new OrmError('NOT_FOUND', `${meta.name}.${rel.name}: no ${target.name} matches ${this.describe(target, where)}`);
       return row;
     };
     if (!isPlainObject(ops)) throw new OrmError('VALIDATION', `${meta.name}.${rel.name} needs create, connect, ...`);
@@ -979,7 +1149,7 @@ export class OrmEngine {
           set[k] = toStorage(meta.name, f, numberOp(meta, f, row[k], value));
           continue;
         }
-        set[k] = toStorage(meta.name, f, value);
+        await this.seal(meta, f, toStorage(meta.name, f, value), set);
         continue;
       }
       if (meta.fks.has(k)) {
@@ -1088,6 +1258,7 @@ export class OrmEngine {
       if (!args[op]) continue;
       out[op] = {};
       for (const field of Object.keys(args[op])) {
+        this.refuseSecret(meta, field, 'aggregated');
         const values = rows.map(r => r[field]).filter(v => v !== null && v !== undefined);
         const best = values.reduce((acc, v) => (acc === undefined || (op === '_min' ? compareRaw(v, acc) < 0 : compareRaw(v, acc) > 0) ? v : acc), undefined as unknown);
         out[op][field] = best === undefined ? null : fromStorage(meta.fields.get(field), best);
@@ -1213,7 +1384,7 @@ export class ModelClient<S extends SchemaDef, N extends keyof S & string> {
 
   async findUniqueOrThrow<A extends FindUniqueArgs<S, N>>(args: A): Promise<Payload<S, N, A>> {
     const found = await this.findUnique(args);
-    if (!found) throw new OrmError('NOT_FOUND', `No ${this.name} found for ${JSON.stringify(args.where)}`);
+    if (!found) throw new OrmError('NOT_FOUND', `No ${this.name} found for ${this.engine.describe(this.meta, args.where)}`);
     return found;
   }
 
@@ -1223,7 +1394,7 @@ export class ModelClient<S extends SchemaDef, N extends keyof S & string> {
 
   async findFirstOrThrow<A extends FindManyArgs<S, N>>(args?: A): Promise<Payload<S, N, A>> {
     const found = await this.findFirst(args);
-    if (!found) throw new OrmError('NOT_FOUND', `No ${this.name} found${args?.where ? ` for ${JSON.stringify(args.where)}` : ''}`);
+    if (!found) throw new OrmError('NOT_FOUND', `No ${this.name} found${args?.where ? ` for ${this.engine.describe(this.meta, args.where)}` : ''}`);
     return found;
   }
 
@@ -1238,7 +1409,7 @@ export class ModelClient<S extends SchemaDef, N extends keyof S & string> {
   update<A extends { where: WhereUnique<S, N>; data: UpdateData<S, N>; select?: Select<S, N>; include?: Include<S, N> }>(args: A): Promise<Payload<S, N, A>> {
     return this.write(async () => {
       const row = await this.engine.findUniqueRow(this.meta, args.where as any, this.ctx);
-      if (!row) throw new OrmError('NOT_FOUND', `No ${this.name} found for ${JSON.stringify(args.where)}`);
+      if (!row) throw new OrmError('NOT_FOUND', `No ${this.name} found for ${this.engine.describe(this.meta, args.where)}`);
       await this.engine.updateRecord(this.meta, row, args.data as any, this.ctx);
       return this.one(row[this.meta.pk], args);
     });
@@ -1267,7 +1438,7 @@ export class ModelClient<S extends SchemaDef, N extends keyof S & string> {
   delete<A extends FindUniqueArgs<S, N>>(args: A): Promise<Payload<S, N, A>> {
     return this.write(async () => {
       const row = await this.engine.findUniqueRow(this.meta, args.where as any, this.ctx);
-      if (!row) throw new OrmError('NOT_FOUND', `No ${this.name} found for ${JSON.stringify(args.where)}`);
+      if (!row) throw new OrmError('NOT_FOUND', `No ${this.name} found for ${this.engine.describe(this.meta, args.where)}`);
       const result = (await this.engine.shape(this.meta, [row], args as any, this.ctx))[0];
       await this.engine.deleteRecord(this.meta, row, this.ctx);
       return result;
@@ -1297,6 +1468,7 @@ export class ModelClient<S extends SchemaDef, N extends keyof S & string> {
   groupBy<A extends GroupByArgs<S, N>>(args: A): Promise<GroupByResult<S, N, A>[]> {
     return this.read(async () => {
       const by = args.by as string[];
+      for (const field of by) this.engine.refuseSecret(this.meta, field, 'grouped by');
       const groups = new Map<string, RawRow[]>();
       for (const row of await this.engine.queryRows(this.meta, args.where as any, this.ctx)) {
         const k = JSON.stringify(by.map(f => row[f] ?? null));
@@ -1318,6 +1490,25 @@ export class ModelClient<S extends SchemaDef, N extends keyof S & string> {
         return 0;
       });
       return out as any;
+    });
+  }
+
+  /**
+   * Check a password against the hash stored in the model's password field (t.password()).
+   * `where` identifies the record like findUnique. False when the password is wrong, when the
+   * record does not exist or has no password; the answer takes as long either way, so the
+   * time does not tell which. With several password fields, name the one to check.
+   */
+  verifyPassword(where: WhereUnique<S, N>, password: string, field?: string): Promise<boolean> {
+    return this.read(async () => {
+      const f = this.engine.passwordField(this.meta, field);
+      const row = await this.engine.findUniqueRow(this.meta, where as any, this.ctx);
+      const stored = row?.[f.name];
+      if (typeof stored !== 'string') {
+        await verifyPassword(DUMMY_PASSWORD_HASH, typeof password === 'string' && password ? password : 'x');
+        return false;
+      }
+      return verifyPassword(stored, password);
     });
   }
 

@@ -1,7 +1,8 @@
 import { ColumnDef } from '../parser/sql.js';
 import { BTree } from '../btree/btree.js';
 import { BufferPoolManager } from '../storage/buffer_pool.js';
-import { CATALOG_ROOT_OFFSET, PageType } from '../storage/constants.js';
+import { CATALOG_ROOT_OFFSET, FLAG_ENCRYPTED, PageType } from '../storage/constants.js';
+import { EncryptionError } from '../crypto/errors.js';
 import { FormatError, headerFlags, inspectHeader, stampHeader } from '../storage/header.js';
 
 export interface TableIndex {
@@ -64,6 +65,11 @@ export class Catalog {
 
   /** Flags word from the file header (see FLAG_ENCRYPTED); 0 until the header has been read */
   public headerFlags = 0;
+  /**
+   * Flags a new file's header gets, and that an existing header must have (set to FLAG_ENCRYPTED
+   * by the database once it knows the file is encrypted, before the header is read)
+   */
+  public fileFlags = 0;
   /** How to call this database in error messages (its path) */
   private name: string;
 
@@ -95,6 +101,15 @@ export class Catalog {
         // File databases are upgraded before this point (storage/upgrade.ts)
         throw new FormatError(`"${this.name}" is in the old file format (v1) and has not been upgraded; open it through new Antopus(path)`);
       }
+      if (state === 'v2' && (headerFlags(page0.buffer) & FLAG_ENCRYPTED) !== (this.fileFlags & FLAG_ENCRYPTED)) {
+        // The header page says one thing and the way the file was opened another. Reading on
+        // would mean treating encrypted bytes as pages (or the other way round), or starting a
+        // new database over the old one
+        if (this.fileFlags & FLAG_ENCRYPTED) {
+          throw new EncryptionError('TAMPERED', `"${this.name}" is opened as an encrypted database, but its header page says it is not: the file was changed`);
+        }
+        throw new EncryptionError('KEY_REQUIRED', `"${this.name}" is encrypted (another process encrypted it, or its header was changed); open it with encryptionKey`);
+      }
     } catch (err) {
       this.bpm.unpinPage(page0.id);
       this.initPromise = null;
@@ -106,7 +121,8 @@ export class Catalog {
       // First time initialization: write the identity (magic, version, flags, stamp) and
       // allocate the catalog BTree
       page0.type = PageType.DB_HEADER;
-      stampHeader(page0.buffer);
+      stampHeader(page0.buffer, this.fileFlags);
+      this.headerFlags = this.fileFlags;
 
       // Create Catalog BTree
       const catTree = await BTree.create(this.bpm);

@@ -18,6 +18,14 @@ import { adoptDefaultDatabase } from './paths.js';
 import { upgradeIfNeeded } from './storage/upgrade.js';
 import { FLAG_ENCRYPTED } from './storage/constants.js';
 import { FORMAT_VERSION, SIGNATURE } from './identity.js';
+import * as nodeCrypto from 'node:crypto';
+import { FormatError, inspectHeader } from './storage/header.js';
+import { SYSTEM_CONTEXT } from './rls/rls.js';
+import { EncryptionError } from './crypto/errors.js';
+import { KeyInput, ParsedKey, SCRYPT_DEFAULT, ScryptParams, checkScryptParams, createKeyFile, deriveKey, keyFilePath, parseKey, readKeyFile, removeKeyFile, stretch, wipe } from './crypto/keys.js';
+import { FILE_ID_SIZE, KeySource, PREAMBLE_SIZE, PREAMBLE_USED, Preamble, buildPreamble, inspectFile, newSalt, parsePreamble, preambleMatches, unwrapDataKey } from './crypto/preamble.js';
+import { LogCipher, databaseCipher } from './crypto/cipher.js';
+import { FieldKeys } from './crypto/fields.js';
 import { VERSION } from './version.js';
 import { SearchEngine } from './search/engine.js';
 
@@ -40,7 +48,65 @@ export interface AntopusOptions {
    * waits for another process's transaction before failing, in ms (default 5000).
    */
   busyTimeout?: number;
+  /**
+   * Encrypt the whole database: every page of the file and of its log (AES-256-GCM). Give
+   * - a 32-byte key: a Uint8Array, 64 hex characters, or the base64 form of 32 bytes, or
+   * - a passphrase (any other string), which is stretched with scrypt and a random salt.
+   *
+   * A new file is created encrypted; an existing encrypted file needs the same key again
+   * (EncryptionError WRONG_KEY otherwise; KEY_REQUIRED without any). An existing file that is
+   * not encrypted is refused (NOT_ENCRYPTED): convert it with Antopus.encrypt(file, key).
+   * What stays readable without the key: that the file is an encrypted Antopus database, its
+   * size, and in the log the numbers of the pages that changed. `:memory:` databases ignore this.
+   */
+  encryptionKey?: KeyInput;
+  /**
+   * `true` without an encryptionKey: encrypt with a random key that Antopus makes and keeps in
+   * "<data folder>/keys/<id>.key" (see defaultDataDir), readable by your user only.
+   *
+   * Be clear about what that gives: a database file that is copied, backed up, synced or leaked
+   * on its own cannot be read. Anyone who can read your files on this machine can read the key
+   * file too, so it does not protect against a taken-over account or machine. For that, pass
+   * an encryptionKey that is not stored on the machine. Back the key file up: without it the
+   * database cannot be opened by anyone.
+   */
+  encryption?: boolean;
+  /**
+   * Key for encrypted fields (the ORM's .encrypted() fields), in the same forms as
+   * encryptionKey. Without it the field key is taken from the database's own encryption key
+   * (the two layers then share one secret: whoever opens the database can read the fields; a
+   * warning says so once), or, for a database that is not encrypted, from an automatic key file.
+   */
+  fieldKey?: KeyInput;
 }
+
+/** @internal Lets compact() give the rewritten file the identity (file id and data key) of the old one */
+const ADOPT = Symbol('antopus.adopt');
+
+interface EncryptionState {
+  fileId: Buffer;
+  /** The file id as text (names the automatic key file) */
+  id: string;
+  /** The key everything in the file is encrypted under (through derived keys). Never leaves this object. */
+  dataKey: Buffer;
+  source: KeySource;
+}
+
+/** How the field key of a database is found again; kept in the table _antopus_keys (nothing in it is secret) */
+interface FieldKeyRecord {
+  /** 'option': the fieldKey option. 'database': derived from the data key. 'file': an automatic key file. */
+  source: 'option' | 'database' | 'file';
+  /** Recognises the right key (see FieldKeys.check) */
+  check: string;
+  /** source 'file': id of the key file */
+  id?: string;
+  /** source 'option' with a passphrase: its salt (base64) and scrypt settings */
+  salt?: string;
+  scrypt?: ScryptParams;
+}
+
+const KEYS_TABLE = '_antopus_keys';
+let sharedSecretWarned = false;
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
@@ -77,6 +143,12 @@ export class Antopus {
   private refreshing: Promise<void> | null = null;
   /** A refresh failed part-way: the next one reloads everything */
   private reloadAll = false;
+  /** Set while the database is encrypted and open */
+  private encryption: EncryptionState | null = null;
+  /** Opening failed: close() then leaves every file as it is */
+  private initFailed = false;
+  private fieldKeyOption: KeyInput | undefined;
+  private fieldKeysPromise: Promise<FieldKeys> | null = null;
   public readonly path: string;
   public readonly initPromise: Promise<void>;
   /** Blob storage: buckets of files with content type and size */
@@ -86,6 +158,14 @@ export class Antopus {
 
   constructor(options?: string | AntopusOptions) {
     const opts: AntopusOptions = typeof options === 'string' ? { path: options } : options ?? {};
+    const inMemory = opts.path === ':memory:';
+    // A key that cannot be a key is a mistake in the call: say so before any file is touched.
+    // (In-memory databases are never encrypted; the options are ignored there.)
+    let key: ParsedKey | null = !inMemory && opts.encryptionKey !== undefined ? parseKey(opts.encryptionKey, 'encryptionKey') : null;
+    if (opts.fieldKey !== undefined) parseKey(opts.fieldKey, 'fieldKey');
+    this.fieldKeyOption = opts.fieldKey;
+    const wantEncryption = !inMemory && (key !== null || opts.encryption === true);
+    const adopt = (opts as { [ADOPT]?: { fileId: Buffer; dataKey: Buffer } })[ADOPT];
     // The default file was called default.db before 0.3.0; it is renamed on first use
     this.path = opts.path ?? adoptDefaultDatabase();
 
@@ -136,18 +216,34 @@ export class Antopus {
     txm.onBeforeCommit(() => catalog.persistAll());
     txm.onRollback(() => catalog.reload());
     txm.onRollback(() => search.reload());
+    // The record of the field key may have been part of what was rolled back: look again next time
+    txm.onRollback(async () => {
+      this.fieldKeysPromise = null;
+    });
 
     this.initPromise = (async () => {
-      // A file written by 0.2.x (format v1) is upgraded first, under the write lock: its log is
-      // recovered with the v1 rules, a backup is kept as "<file>.v1.bak", then it is stamped v2
-      if (log instanceof FileWal) await upgradeIfNeeded(dbPath, log, vfs);
-      // Recovery: committed transactions still in the log are copied into the file first
-      if (log instanceof FileWal && log.hasCommittedPages) await txm.exclusive(() => bpm.checkpoint());
-      await txm.transact(async () => {
-        await catalog.init();
-        await storageEngine.maintain();
-      });
-      await search.init();
+      try {
+        // A file written by 0.2.x (format v1) is upgraded first, under the write lock: its log is
+        // recovered with the v1 rules, a backup is kept as "<file>.v1.bak", then it is stamped v2
+        if (log instanceof FileWal) await upgradeIfNeeded(dbPath, log, vfs);
+        // Encrypted or not is settled next, before a single page is read: the key is checked,
+        // and from then on the file and the log are read and written through it
+        if (log instanceof FileWal && vfs instanceof FileVFS) await this.unlock(log, vfs, key, wantEncryption, adopt);
+        // Recovery: committed transactions still in the log are copied into the file first
+        if (log instanceof FileWal && log.hasCommittedPages) await txm.exclusive(() => bpm.checkpoint());
+        await txm.transact(async () => {
+          await catalog.init();
+          await storageEngine.maintain();
+        });
+        await search.init();
+      } catch (err) {
+        this.initFailed = true;
+        throw err;
+      } finally {
+        // The key the app passed is not kept: only the keys derived from it are
+        if (key?.kind === 'raw') wipe(key.key);
+        key = null;
+      }
     })();
     this.storage = new BlobStorage(storageEngine);
 
@@ -160,8 +256,312 @@ export class Antopus {
           console.log(`📁 Database: ${this.path}`);
           console.log(`🔓 You enabled this console (studio: true). It has no authentication — keep it on this machine, or put your own auth in front of it.\n`);
         });
+      }, () => {
+        // The database did not open, so there is nothing to show; the reason reaches the app
+        // through initPromise and every query
       });
     }
+  }
+
+  /**
+   * Settle whether the database is encrypted, and if it is, check the key and route the file
+   * and the log through it. Runs once while opening, before any page is read.
+   *
+   * What the file itself says decides (its first block is readable without a key): an existing
+   * file is never re-interpreted because of an option. Creating an encrypted file, and loading
+   * the key of one, happen under the write lock, so two processes opening the same new file end
+   * up with one preamble and one data key.
+   */
+  private async unlock(log: FileWal, vfs: FileVFS, key: ParsedKey | null, wanted: boolean, adopt?: { fileId: Buffer; dataKey: Buffer }): Promise<void> {
+    const file = nodePath.resolve(this.path);
+    const refuse = (info: { state: string }): void => {
+      if (info.state !== 'other') return;
+      // Give the reason the header check gives; a header that passes it has an "encrypted" flag
+      // and key block that contradict each other
+      const head = Buffer.alloc(128);
+      const fd = fs.openSync(file, 'r');
+      try {
+        fs.readSync(fd, head, 0, 128, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      inspectHeader(head, this.path);
+      throw new FormatError(`"${this.path}" has a damaged header: it is marked as ${head.readUInt32LE(20) & FLAG_ENCRYPTED ? 'encrypted but has no key block' : 'not encrypted but has a key block'}`);
+    };
+    const notEncrypted = () =>
+      new EncryptionError('NOT_ENCRYPTED', `"${this.path}" is not encrypted, but ${key ? 'an encryptionKey was given' : 'encryption was asked for'}. Open it without, or encrypt it first with Antopus.encrypt(file, key)`);
+
+    let info = inspectFile(file);
+    refuse(info);
+    // The log of an encrypted database next to a file that is not one: they do not belong together
+    const strayLog = (what: string) =>
+      new FormatError(`"${this.path}.wal" is the log of an encrypted database, but "${this.path}" is ${what}. If the log is a leftover, delete it`);
+    if (info.state === 'v2' && !info.encrypted) {
+      if (wanted) throw notEncrypted();
+      if (log.sealedWithoutKey) throw strayLog('not encrypted');
+      return;
+    }
+    if (info.state === 'blank' && !wanted) {
+      // A new, plain database
+      if (log.sealedWithoutKey) throw strayLog('empty');
+      return;
+    }
+    // No key at all for an encrypted file: say so at once, without waiting for the lock
+    if (info.encrypted && !key) this.keyFromFile(parsePreamble(info.block!, this.path));
+
+    await log.lock(true);
+    try {
+      // Look again: another process may have created (or encrypted) the file while we waited
+      info = inspectFile(file);
+      refuse(info);
+      if (info.state === 'v2' && !info.encrypted) throw notEncrypted();
+
+      let state: EncryptionState;
+      if (info.encrypted) {
+        const preamble = parsePreamble(info.block!, this.path);
+        const master = await this.masterKey(preamble, key);
+        try {
+          state = { fileId: Buffer.from(preamble.fileId), id: preamble.id, dataKey: unwrapDataKey(preamble, master, this.path), source: preamble.source };
+        } finally {
+          wipe(master);
+        }
+      } else {
+        // The file is empty. A plain database that has only written to its log so far looks
+        // the same from the file alone: its committed pages give it away
+        if (!wanted) return;
+        if (log.sealedWithoutKey) throw strayLog('empty');
+        if (log.hasCommittedPages) throw notEncrypted();
+        state = await this.createEncrypted(file, key, adopt);
+      }
+      vfs.useCipher(databaseCipher(state.dataKey, state.fileId));
+      log.useCipher(new LogCipher(state.dataKey, state.fileId));
+      this.catalog.fileFlags = FLAG_ENCRYPTED;
+      this.encryption = state;
+    } finally {
+      log.unlock();
+    }
+  }
+
+  /** The key kept in the automatic key file of an encrypted database; KEY_REQUIRED if there is none */
+  private keyFromFile(preamble: Preamble): Buffer {
+    const fromFile = readKeyFile(preamble.id);
+    if (fromFile) return fromFile;
+    throw new EncryptionError('KEY_REQUIRED', preamble.source === KeySource.KeyFile
+      ? `"${this.path}" is encrypted with an automatic key, and its key file "${keyFilePath(preamble.id)}" is not on this machine. Restore the key file, or pass the key as encryptionKey`
+      : `"${this.path}" is encrypted: an encryption key is required (pass encryptionKey${preamble.source === KeySource.Passphrase ? ', the passphrase it was encrypted with' : ''})`);
+  }
+
+  /** The master key for an existing encrypted file, from the key given or the automatic key file */
+  private async masterKey(preamble: Preamble, key: ParsedKey | null): Promise<Buffer> {
+    if (!key) return this.keyFromFile(preamble);
+    if (key.kind === 'raw') return Buffer.from(key.key);
+    if (preamble.source !== KeySource.Passphrase) {
+      // The file was not encrypted with a passphrase, so no passphrase can be right
+      throw new EncryptionError('WRONG_KEY', `Wrong encryption key for "${this.path}" (it was encrypted with a 32-byte key, not a passphrase)`);
+    }
+    return stretch(key.text, preamble.salt, preamble.scrypt);
+  }
+
+  /**
+   * Make the (empty) file an encrypted database: write its preamble, safely on disk before
+   * anything else is written. Called under the write lock.
+   */
+  private async createEncrypted(file: string, key: ParsedKey | null, adopt?: { fileId: Buffer; dataKey: Buffer }): Promise<EncryptionState> {
+    const fileId = adopt ? Buffer.from(adopt.fileId) : nodeCrypto.randomBytes(FILE_ID_SIZE);
+    const id = fileId.toString('hex');
+    const dataKey = adopt ? Buffer.from(adopt.dataKey) : nodeCrypto.randomBytes(32);
+    let master: Buffer;
+    let source: KeySource;
+    let salt: Buffer | undefined;
+    if (key?.kind === 'raw') {
+      master = Buffer.from(key.key);
+      source = KeySource.Key;
+    } else if (key) {
+      salt = newSalt();
+      master = await stretch(key.text, salt, SCRYPT_DEFAULT);
+      source = KeySource.Passphrase;
+    } else {
+      // No key given: a random one, kept in a key file. The key file is on disk before the
+      // database says it is encrypted, so there is never an encrypted file without its key
+      source = KeySource.KeyFile;
+      const existing = readKeyFile(id);
+      master = existing ?? nodeCrypto.randomBytes(32);
+      if (!existing) createKeyFile(id, master);
+    }
+    const block = buildPreamble({ fileId, source, salt, scrypt: SCRYPT_DEFAULT, master, dataKey });
+    wipe(master);
+    const fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_CREAT, 0o666);
+    try {
+      fs.writeSync(fd, block, 0, PREAMBLE_SIZE, 0);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { fileId, id, dataKey, source };
+  }
+
+  /**
+   * Change the key of an encrypted database. Instant, whatever the size of the database: the
+   * data stays encrypted under the same internal data key, and only the small block that wraps
+   * that key is rewritten for the new key. Give a 32-byte key or a passphrase, as for
+   * encryptionKey.
+   *
+   * From then on only the new key opens the file. Connections that are open (here or in other
+   * processes) keep working. Note what rekey cannot do: someone who has BOTH the old key and a
+   * copy of the file made before the rekey can still read that copy (and, since the data key
+   * is unchanged, later copies too). After a key was exposed, use Antopus.decrypt and
+   * Antopus.encrypt to re-encrypt the data under a new data key.
+   */
+  async rekey(newKey: KeyInput): Promise<void> {
+    const parsed = parseKey(newKey, 'rekey: the new key');
+    await this.initPromise;
+    const state = this.encryption;
+    const log = this.log;
+    if (!state || !(log instanceof FileWal)) {
+      throw new EncryptionError('NOT_ENCRYPTED', `"${this.path}" is not encrypted, so it has no key to change${this.path === ':memory:' ? ' (in-memory databases are never encrypted)' : '. Encrypt it with Antopus.encrypt(file, key)'}`);
+    }
+    if (this.closed) throw new Error('The database is closed');
+    if (this.txm.current()) throw new Error('rekey() is not possible inside a transaction');
+    const file = nodePath.resolve(this.path);
+    let salt: Buffer | undefined;
+    const master = parsed.kind === 'raw' ? Buffer.from(parsed.key) : await stretch(parsed.text, (salt = newSalt()), SCRYPT_DEFAULT);
+    try {
+      // Under the write lock: no other process changes the preamble or opens the file meanwhile
+      await this.txm.exclusive(async () => {
+        const info = inspectFile(file);
+        const current = info.encrypted && info.block ? parsePreamble(info.block, this.path) : null;
+        if (!current || !preambleMatches(current, state.dataKey)) {
+          throw new EncryptionError('TAMPERED', `"${this.path}" no longer holds the key block of the database that is open: the file was replaced or changed`);
+        }
+        const source = parsed.kind === 'raw' ? KeySource.Key : KeySource.Passphrase;
+        const block = buildPreamble({ fileId: state.fileId, source, salt, scrypt: SCRYPT_DEFAULT, master, dataKey: state.dataKey });
+        const fd = fs.openSync(file, 'r+');
+        try {
+          // The used bytes all lie in the first disk sector: the old key block or the new one
+          // is on disk, never a mix
+          fs.writeSync(fd, block, 0, PREAMBLE_USED, 0);
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+        // The automatic key no longer opens anything
+        if (state.source === KeySource.KeyFile) removeKeyFile(state.id);
+        state.source = source;
+      });
+    } finally {
+      wipe(master);
+      if (parsed.kind === 'raw') wipe(parsed.key);
+    }
+  }
+
+  /**
+   * @internal The keys for encrypted fields (see the fieldKey option), found or made on first
+   * use. How the key is found again is recorded in the table _antopus_keys, together with a
+   * check value, so a wrong fieldKey is reported as WRONG_KEY instead of as damaged values.
+   */
+  fieldKeys(): Promise<FieldKeys> {
+    if (!this.fieldKeysPromise) {
+      const promise: Promise<FieldKeys> = this.initPromise.then(() => this.txm.transact(() => this.loadFieldKeys()));
+      this.fieldKeysPromise = promise;
+      promise.catch(() => {
+        if (this.fieldKeysPromise === promise) this.fieldKeysPromise = null;
+      });
+    }
+    return this.fieldKeysPromise;
+  }
+
+  private async fieldKeyRecord(): Promise<FieldKeyRecord | null> {
+    if (!this.catalog.getTable(KEYS_TABLE)) return null;
+    const stored = (await this.executor.execute(this.parser.parse(`SELECT value FROM ${KEYS_TABLE} WHERE name = ?`), ['field-key'], SYSTEM_CONTEXT)).rows[0]?.value;
+    if (typeof stored !== 'string') return null;
+    let record: any;
+    try {
+      record = JSON.parse(stored);
+    } catch {
+      record = null;
+    }
+    if (!record || typeof record !== 'object' || !['option', 'database', 'file'].includes(record.source) || typeof record.check !== 'string') {
+      throw new EncryptionError('TAMPERED', `The record of the field key in "${this.path}" (table ${KEYS_TABLE}) is damaged`);
+    }
+    return { source: record.source, check: record.check, id: typeof record.id === 'string' ? record.id : undefined, salt: typeof record.salt === 'string' ? record.salt : undefined, scrypt: record.scrypt && typeof record.scrypt === 'object' ? { logN: Number(record.scrypt.logN), r: Number(record.scrypt.r), p: Number(record.scrypt.p) } : undefined };
+  }
+
+  private async saveFieldKeyRecord(record: FieldKeyRecord): Promise<void> {
+    if (!this.catalog.getTable(KEYS_TABLE)) {
+      await this.catalog.createTable(KEYS_TABLE, [
+        { name: 'name', type: 'TEXT', isPrimaryKey: true },
+        { name: 'value', type: 'TEXT', isNotNull: true },
+      ]);
+    }
+    await this.executor.execute(this.parser.parse(`DELETE FROM ${KEYS_TABLE} WHERE name = ?`), ['field-key'], SYSTEM_CONTEXT);
+    await this.executor.execute(this.parser.parse(`INSERT INTO ${KEYS_TABLE} (name, value) VALUES (?, ?)`), ['field-key', JSON.stringify(record)], SYSTEM_CONTEXT);
+  }
+
+  /** The root key of the field layer derived from this database's data key */
+  private databaseFieldRoot(state: EncryptionState): Buffer {
+    return deriveKey(state.dataKey, state.fileId, 'field-root/v1');
+  }
+
+  private async loadFieldKeys(): Promise<FieldKeys> {
+    const record = await this.fieldKeyRecord();
+    const where = `"${this.path}"`;
+    let root: Buffer;
+    let next: Omit<FieldKeyRecord, 'check'>;
+    if (this.fieldKeyOption !== undefined) {
+      const parsed = parseKey(this.fieldKeyOption, 'fieldKey');
+      if (parsed.kind === 'raw') {
+        root = parsed.key;
+        next = { source: 'option' };
+      } else {
+        // A passphrase needs a salt that stays with the database
+        const known = record?.source === 'option' && record.salt && record.scrypt ? record : null;
+        const scrypt = known?.scrypt ?? SCRYPT_DEFAULT;
+        checkScryptParams(scrypt, where);
+        const salt = known ? Buffer.from(known.salt!, 'base64') : newSalt();
+        root = await stretch(parsed.text, salt, scrypt);
+        next = { source: 'option', salt: salt.toString('base64'), scrypt };
+      }
+    } else if (record?.source === 'option') {
+      throw new EncryptionError('KEY_REQUIRED', `The encrypted fields of ${where} were written with a fieldKey; pass the same fieldKey to read or write them`);
+    } else if (record?.source === 'file') {
+      const fromFile = record.id ? readKeyFile(record.id) : null;
+      if (!fromFile) throw new EncryptionError('KEY_REQUIRED', `The key file for the encrypted fields of ${where}${record.id ? ` ("${keyFilePath(record.id)}")` : ''} is not on this machine. Restore it, or pass the key as fieldKey`);
+      root = fromFile;
+      next = { source: 'file', id: record.id };
+    } else if (this.encryption) {
+      root = this.databaseFieldRoot(this.encryption);
+      next = { source: 'database' };
+      if (!sharedSecretWarned) {
+        sharedSecretWarned = true;
+        process.emitWarning(
+          'Encrypted fields use a key derived from the database encryption key: the two layers share one secret, so whoever can open the database can also read the encrypted fields. Pass a separate fieldKey to keep them apart.',
+          { type: 'AntopusWarning', code: 'ANTOPUS_SHARED_FIELD_KEY' }
+        );
+      }
+    } else if (record?.source === 'database') {
+      throw new EncryptionError('KEY_REQUIRED', `The encrypted fields of ${where} were written while the database was encrypted, with a key derived from it; that key is gone with the encryption. Pass the field key as fieldKey`);
+    } else if (this.path === ':memory:') {
+      // Nothing outlives the process: a random key that is never stored
+      root = nodeCrypto.randomBytes(32);
+      next = { source: 'option' };
+    } else {
+      // A plain database and no key given: a random key in an automatic key file
+      const id = nodeCrypto.randomBytes(16).toString('hex');
+      root = nodeCrypto.randomBytes(32);
+      createKeyFile(id, root);
+      next = { source: 'file', id };
+    }
+    const keys = new FieldKeys(root);
+    wipe(root);
+    if (record) {
+      if (!keys.matches(record.check)) {
+        keys.destroy();
+        throw new EncryptionError('WRONG_KEY', `Wrong field key for ${where}: its encrypted fields were written with another key`);
+      }
+    } else {
+      await this.saveFieldKeyRecord({ ...next, check: keys.check() });
+    }
+    return keys;
   }
 
   /** Wait for initialization, then pick up changes made by other processes */
@@ -326,7 +726,7 @@ export class Antopus {
       signature: SIGNATURE,
       formatVersion: FORMAT_VERSION,
       path: this.path,
-      encrypted: (this.catalog.headerFlags & FLAG_ENCRYPTED) !== 0,
+      encrypted: this.encryption !== null || (this.catalog.headerFlags & FLAG_ENCRYPTED) !== 0,
     };
   }
 
@@ -378,6 +778,7 @@ export class Antopus {
       ready: () => this.sync(),
       transaction: fn => this.transaction(fn),
       hasSelectPolicy: table => (this.rls.listPolicies(table)[0]?.policies ?? []).some(p => p.actions.includes('SELECT')),
+      fieldKeys: () => this.fieldKeys(),
     };
     return createClient<S>(new OrmEngine(host, schema), host, undefined);
   }
@@ -403,16 +804,79 @@ export class Antopus {
    *
    * The database must not be open anywhere else while this runs (close it first).
    * Pieces of interrupted uploads are dropped along the way.
+   *
+   * An encrypted database stays encrypted, with the same key: pass it as encryptionKey (not
+   * needed when the key is in an automatic key file).
    */
-  static async compact(filePath: string): Promise<{ before: number; after: number }> {
+  static compact(filePath: string, options: { encryptionKey?: KeyInput } = {}): Promise<{ before: number; after: number }> {
+    return Antopus.rewrite(filePath, 'compact', options.encryptionKey);
+  }
+
+  /**
+   * Encrypt an existing database file in place (see the encryptionKey option for what a key can
+   * be; leave the key out to use an automatic key file, with the limits described at the
+   * `encryption` option). The file is rewritten into a new encrypted file, which then takes the
+   * place of the old one, exactly as compact() does; a file written by 0.2.x is upgraded first.
+   *
+   * The database must not be open anywhere else while this runs.
+   *
+   * What this cannot do: the old, unencrypted file is deleted, not wiped. Its bytes may stay
+   * on the disk until they are overwritten, and copies made earlier (backups, "<file>.v1.bak"
+   * left by a format upgrade) are not touched. Delete those yourself.
+   */
+  static encrypt(filePath: string, key?: KeyInput): Promise<{ before: number; after: number }> {
+    return Antopus.rewrite(filePath, 'encrypt', key);
+  }
+
+  /**
+   * Remove the encryption from a database file: it is rewritten as a plain file, which then
+   * takes the place of the encrypted one. Needs the key (not when it is in an automatic key
+   * file). The database must not be open anywhere else while this runs.
+   *
+   * Encrypted fields stay encrypted (they are a separate layer). If their key was derived from
+   * the database key, it is saved to an automatic key file first, so they stay readable on this
+   * machine.
+   */
+  static decrypt(filePath: string, key?: KeyInput): Promise<{ before: number; after: number }> {
+    return Antopus.rewrite(filePath, 'decrypt', key);
+  }
+
+  /** compact, encrypt and decrypt: copy everything into a new file, then swap the files */
+  private static async rewrite(filePath: string, mode: 'compact' | 'encrypt' | 'decrypt', key?: KeyInput): Promise<{ before: number; after: number }> {
     const file = nodePath.resolve(filePath);
     if (!fs.existsSync(file)) throw new Error(`Database file "${file}" does not exist`);
+    if (key !== undefined) parseKey(key, mode === 'encrypt' ? 'encrypt: the key' : 'encryptionKey');
+    const info = inspectFile(file);
+    if (mode === 'encrypt' && info.encrypted) {
+      throw new EncryptionError('ALREADY_ENCRYPTED', `"${file}" is encrypted already. To change its key, open it and call rekey(newKey)`);
+    }
+    if (mode === 'decrypt' && !info.encrypted && info.state !== 'other') {
+      throw new EncryptionError('NOT_ENCRYPTED', `"${file}" is not encrypted: there is nothing to decrypt`);
+    }
     const tmp = `${file}.compact`;
     for (const leftover of [tmp, `${tmp}.wal`]) fs.rmSync(leftover, { force: true });
     const before = fs.statSync(file).size;
 
-    const src = new Antopus(file);
-    const dst = new Antopus(tmp);
+    const src = new Antopus({ path: file, ...(mode !== 'encrypt' && key !== undefined ? { encryptionKey: key } : {}) });
+    try {
+      await src.initPromise;
+    } catch (err) {
+      await src.close().catch(() => {});
+      throw err;
+    }
+    const from = src.encryption;
+    const dstOptions: AntopusOptions & { [ADOPT]?: { fileId: Buffer; dataKey: Buffer } } = { path: tmp };
+    if (mode === 'encrypt') {
+      if (key !== undefined) dstOptions.encryptionKey = key;
+      else dstOptions.encryption = true;
+    } else if (mode === 'compact' && from) {
+      // Same key, and the same identity inside: everything derived from the data key (the
+      // automatic key file's name, a field key derived from the database key) stays valid
+      if (key !== undefined) dstOptions.encryptionKey = key;
+      else dstOptions.encryption = true;
+      dstOptions[ADOPT] = { fileId: from.fileId, dataKey: from.dataKey };
+    }
+    const dst = new Antopus(dstOptions);
     try {
       await src.initPromise;
       await dst.initPromise;
@@ -465,12 +929,26 @@ export class Antopus {
           target.nextAutoIncId = schema.nextAutoIncId;
         });
       }
+
+      if (mode === 'decrypt' && from) {
+        // Fields encrypted under a key derived from the database key would be lost with it:
+        // keep that key in an automatic key file and point the plain database at it
+        const record = await dst.fieldKeyRecord();
+        if (record?.source === 'database') {
+          const id = nodeCrypto.randomBytes(16).toString('hex');
+          const root = src.databaseFieldRoot(from);
+          createKeyFile(id, root);
+          wipe(root);
+          await dst.txm.transact(() => dst.saveFieldKeyRecord({ source: 'file', id, check: record.check }));
+        }
+      }
     } catch (err) {
       await dst.close().catch(() => {});
       await src.close().catch(() => {});
       for (const leftover of [tmp, `${tmp}.wal`]) fs.rmSync(leftover, { force: true });
       throw err;
     }
+    const oldKeyFile = mode === 'decrypt' && from?.source === KeySource.KeyFile ? from.id : null;
     await dst.close();
     await src.close();
 
@@ -486,6 +964,8 @@ export class Antopus {
     }
     fs.rmSync(backup, { force: true });
     fs.rmSync(`${tmp}.wal`, { force: true });
+    // The automatic key of the encrypted file opens nothing any more
+    if (oldKeyFile) removeKeyFile(oldKeyFile);
     return { before, after: fs.statSync(file).size };
   }
 
@@ -499,6 +979,17 @@ export class Antopus {
       this.studioServer = null;
     }
     await this.initPromise.catch(() => {});
+    if (this.initFailed) {
+      // The database never opened (wrong or missing key, not a database, ...): nothing was
+      // changed, and nothing is changed now. In particular its log is not checkpointed or
+      // deleted by a connection that could not read it.
+      this.closed = true;
+      await this.vfs.close().catch(() => {});
+      if (this.log instanceof FileWal) await this.log.closeUnopened();
+      else this.log.close();
+      this.txm.dispose();
+      return;
+    }
     await this.storage.idle();
     // A transaction left open with BEGIN is rolled back, like any database connection closing
     if (this.txm.inExplicitTransaction) await this.txm.rollback();
@@ -509,6 +1000,12 @@ export class Antopus {
       // Everything is in the database file now; the empty log is removed
       this.log.close(true);
     });
+    this.txm.dispose();
+    // Keys do not outlive the connection
+    if (this.encryption) wipe(this.encryption.dataKey);
+    this.encryption = null;
+    this.fieldKeysPromise?.then(keys => keys.destroy()).catch(() => {});
+    this.fieldKeysPromise = null;
   }
 }
 
@@ -554,6 +1051,13 @@ export * from './paths.js';
 export * from './identity.js';
 export { VERSION } from './version.js';
 export { FormatError } from './storage/header.js';
+export { EncryptionError } from './crypto/errors.js';
+export { inspectFile } from './crypto/preamble.js';
+export type { FileInfo } from './crypto/preamble.js';
+export type { EncryptionErrorCode } from './crypto/errors.js';
+export type { KeyInput } from './crypto/keys.js';
+export { FieldKeys, encryptValue, decryptValue, blindIndex, hashPassword, verifyPassword, isEncryptedValue, isPasswordHash } from './crypto/fields.js';
+export type { FieldContext } from './crypto/fields.js';
 export * from './search/engine.js';
 export * from './search/analyzer.js';
 export * from './search/http.js';
