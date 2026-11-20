@@ -9,6 +9,9 @@ dist/
 *.db
 *.db-*
 *.db.*
+*.arifdb
+*.arifdb.*
+*.arifdb-*
 *.wal
 *.lock
 *.conns

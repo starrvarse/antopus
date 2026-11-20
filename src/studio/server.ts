@@ -1,5 +1,6 @@
 import * as http from 'node:http';
 import type { Antopus } from '../index.js';
+import { SIGNATURE } from '../identity.js';
 import { SQL_RESERVED_WORDS } from '../parser/sql.js';
 import { createStorageHandler, StorageHandler } from '../blob/http.js';
 import { createSearchHandler, SearchHandler } from '../search/http.js';
@@ -385,7 +386,8 @@ export class StudioServer {
               searchIndexes: (await this.db.search.listIndexes()).length,
               rlsPolicies: this.db.getRLSEngine().listPolicies(),
               cachedPages: this.db.getBufferPool().cachedPageCount,
-              dbPath: this.db.path
+              dbPath: this.db.path,
+              about: this.db.about()
             };
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify(stats));
@@ -648,6 +650,14 @@ export class StudioServer {
       flex: 1;
       overflow-y: auto;
       padding: 10px 6px;
+    }
+
+    .sidebar-footer {
+      padding: 8px 14px;
+      border-top: 1px solid var(--border-subtle);
+      font-size: 10.5px;
+      line-height: 1.4;
+      color: var(--text-subtle);
     }
 
     .nav-item {
@@ -1839,6 +1849,7 @@ export class StudioServer {
         <div class="empty-hint">No search indexes yet</div>
       </div>
     </div>
+    <div class="sidebar-footer" id="signatureFooter">${SIGNATURE}</div>
   </aside>
 
   <!-- Main Content Area -->
@@ -3104,6 +3115,8 @@ export class StudioServer {
       const row = (label, value) => '<div class="stat-row"><span>' + label + '</span><span>' + escapeHtml(value) + '</span></div>';
       document.getElementById('statsDetail').innerHTML =
         row('Database file', data.dbPath) +
+        row('File format', 'v' + data.about.formatVersion + (data.about.encrypted ? ', encrypted' : '')) +
+        row('Antopus', data.about.version) +
         row('Tables', data.tables) +
         row('Storage buckets', data.buckets) +
         row('Search indexes', data.searchIndexes) +

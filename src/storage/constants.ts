@@ -6,7 +6,10 @@
 
 export const PAGE_SIZE = 4096; // 4 KB
 export const DB_MAGIC = 'ANTOPUS1'; // 8 bytes magic identifier
-export const DB_VERSION = 1;
+/** Format version this code writes (2 since 0.3.0: identity stamp + flags in the header) */
+export const DB_VERSION = 2;
+/** The format of 0.2.x files; opened by upgrading them in place (see storage/upgrade.ts) */
+export const DB_VERSION_V1 = 1;
 
 export enum PageType {
   DB_HEADER = 0x01,
@@ -25,8 +28,22 @@ export const PAGE_HEADER_SIZE = 16; // Standard 16 bytes header on every page
  * [8..11]  uint32: version
  * [12..15] uint32: catalog B+ Tree root page
  * [16..19] uint32: head of the free page list (0 = empty)
+ * Format v2 adds:
+ * [20..23] uint32: flags (bit 0 = encrypted; the other bits are reserved and must be 0)
+ * [24..55] identity stamp, 32 bytes (HEADER_STAMP in identity.ts, derived from the signature)
+ * [56..127] reserved, zero
+ * The rest of page 0 (128..4095) is unused.
  */
+export const VERSION_OFFSET = 8;
+export const CATALOG_ROOT_OFFSET = 12;
 export const FREELIST_HEAD_OFFSET = 16;
+export const FLAGS_OFFSET = 20;
+export const STAMP_OFFSET = 24;
+export const STAMP_SIZE = 32;
+/** Header flag: the file's pages are encrypted */
+export const FLAG_ENCRYPTED = 0x01;
+/** Flag bits this code understands; a file with any other bit set was written by a newer version */
+export const KNOWN_FLAGS = FLAG_ENCRYPTED;
 
 /**
  * Page Header Layout (16 bytes):

@@ -1,7 +1,8 @@
 import { ColumnDef } from '../parser/sql.js';
 import { BTree } from '../btree/btree.js';
 import { BufferPoolManager } from '../storage/buffer_pool.js';
-import { DB_MAGIC, DB_VERSION, PageType } from '../storage/constants.js';
+import { CATALOG_ROOT_OFFSET, PageType } from '../storage/constants.js';
+import { FormatError, headerFlags, inspectHeader, stampHeader } from '../storage/header.js';
 
 export interface TableIndex {
   name: string;
@@ -61,8 +62,14 @@ export class Catalog {
   /** Cheap summary of what changes between commits (roots, counts, ids, columns) */
   private lastFingerprint: Map<string, string> = new Map();
 
-  constructor(bpm: BufferPoolManager) {
+  /** Flags word from the file header (see FLAG_ENCRYPTED); 0 until the header has been read */
+  public headerFlags = 0;
+  /** How to call this database in error messages (its path) */
+  private name: string;
+
+  constructor(bpm: BufferPoolManager, name = 'database') {
     this.bpm = bpm;
+    this.name = name;
   }
 
   async init(): Promise<void> {
@@ -79,23 +86,37 @@ export class Catalog {
     const page0 = await this.bpm.getPage(0);
     const view = page0.view;
 
-    let catRootPageId = view.getUint32(12, true);
+    let catRootPageId = view.getUint32(CATALOG_ROOT_OFFSET, true);
+    // Recognise the file by its content before trusting anything in it
+    let state;
+    try {
+      state = inspectHeader(page0.buffer, this.name);
+      if (state === 'v1') {
+        // File databases are upgraded before this point (storage/upgrade.ts)
+        throw new FormatError(`"${this.name}" is in the old file format (v1) and has not been upgraded; open it through new Antopus(path)`);
+      }
+    } catch (err) {
+      this.bpm.unpinPage(page0.id);
+      this.initPromise = null;
+      throw err;
+    }
 
-    if (catRootPageId === 0) {
-      // First time initialization: write DB magic and allocate catalog BTree
+    // (A header without a catalog cannot be committed; if one is ever found, start the catalog)
+    if (state === 'blank' || catRootPageId === 0) {
+      // First time initialization: write the identity (magic, version, flags, stamp) and
+      // allocate the catalog BTree
       page0.type = PageType.DB_HEADER;
-      const magicBytes = encoder.encode(DB_MAGIC);
-      page0.buffer.set(magicBytes, 0);
-      view.setUint32(8, DB_VERSION, true);
+      stampHeader(page0.buffer);
 
       // Create Catalog BTree
       const catTree = await BTree.create(this.bpm);
       catRootPageId = catTree.rootPageId;
-      view.setUint32(12, catRootPageId, true);
+      view.setUint32(CATALOG_ROOT_OFFSET, catRootPageId, true);
       this.catalogBTree = catTree;
       page0.isDirty = true;
       this.bpm.unpinPage(page0.id, true);
     } else {
+      this.headerFlags = headerFlags(page0.buffer);
       this.bpm.unpinPage(page0.id);
       this.catalogBTree = new BTree(this.bpm, catRootPageId);
       for (const meta of await this.readCatalog()) {

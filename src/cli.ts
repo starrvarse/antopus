@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 
-import { Antopus, defaultDatabasePath } from './index.js';
+import { Antopus, adoptDefaultDatabase, defaultDatabasePath, SIGNATURE, VERSION } from './index.js';
 import * as path from 'node:path';
 
 async function main() {
   const args = process.argv.slice(2);
 
   if (args[0] === 'compact') {
-    const file = path.resolve(args[1] ?? defaultDatabasePath());
+    const file = path.resolve(args[1] ?? adoptDefaultDatabase());
     console.log(`Compacting ${file} (make sure nothing else has it open)...`);
     const mb = (n: number) => (n / 1024 / 1024).toFixed(1) + ' MB';
     const { before, after } = await Antopus.compact(file);
@@ -17,7 +17,9 @@ async function main() {
 
   if (args.includes('--help') || args.includes('-h')) {
     console.log(`
-⚡ Antopus Studio CLI
+⚡ Antopus Studio CLI  v${VERSION}
+${SIGNATURE}
+
 Usage:
   npx antopus [dbPath] [options]
   npx antopus studio [dbPath] [options]
@@ -25,6 +27,8 @@ Usage:
 
   dbPath defaults to ${defaultDatabasePath()}
   (set ANTOPUS_HOME to change the folder)
+  .arifdb is the recommended extension; any file name works, and files made by
+  0.2.x (.db) are upgraded on open, keeping a copy as <file>.v1.bak
 
 Options:
   --port, -p <number>   Port to run Studio on (default: 5555)
@@ -33,14 +37,14 @@ Options:
 
 Examples:
   npx antopus
-  npx antopus ./mydata.db
-  npx antopus studio ./mydata.db --port 8080
+  npx antopus ./mydata.arifdb
+  npx antopus studio ./mydata.arifdb --port 8080
 `);
     process.exit(0);
   }
 
   // Parse db path
-  let dbPath = defaultDatabasePath();
+  let dbPath: string | null = null;
   let port = 5555;
   let host = 'localhost';
 
@@ -57,7 +61,8 @@ Examples:
     }
   }
 
-  const resolvedPath = path.resolve(dbPath);
+  // No path given: the default file (default.db from before 0.3.0 is renamed to default.arifdb)
+  const resolvedPath = path.resolve(dbPath ?? adoptDefaultDatabase());
 
   console.log(`
 ┌────────────────────────────────────────────────────────┐
@@ -66,6 +71,7 @@ Examples:
 │  🌐 Local URL:     http://${host}:${port}`.padEnd(57) + `│
 │  🛡️  Zero-Dependency Pure TypeScript Engine             │
 └────────────────────────────────────────────────────────┘
+  ${SIGNATURE}
 `);
 
   const db = new Antopus({

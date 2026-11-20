@@ -125,7 +125,7 @@ Requires Node.js **20.15+**. Ships ESM and CommonJS builds with type definitions
 ```typescript
 import { Antopus } from '@bigsur/antopus';
 
-const db = new Antopus('./app.db'); // or ':memory:'
+const db = new Antopus('./app.arifdb'); // or ':memory:'
 
 await db.exec(`
   CREATE TABLE IF NOT EXISTS clients (
@@ -150,7 +150,7 @@ const { rows } = await db.query(
 await db.close();
 ```
 
-Want to look inside? Run `npx antopus ./app.db` to open it in [Studio](#studio).
+Want to look inside? Run `npx antopus ./app.arifdb` to open it in [Studio](#studio).
 
 ---
 
@@ -161,7 +161,7 @@ The schema is plain TypeScript, so every query and result is fully typed. When t
 ```typescript
 import { Antopus, t } from '@bigsur/antopus';
 
-const db = new Antopus('./app.db');
+const db = new Antopus('./app.arifdb');
 const orm = db.orm({
   User: {
     id: t.id(),                                   // or t.uuid()
@@ -293,7 +293,7 @@ Long scans regularly yield to the event loop, so the rest of your app stays resp
 
 <br>
 
-With no path, `new Antopus()` (and `npx antopus`) stores data in `default.db` inside a per-user folder, created on first use:
+With no path, `new Antopus()` (and `npx antopus`) stores data in `default.arifdb` inside a per-user folder, created on first use (a `default.db` left there by 0.2.x is renamed):
 
 | Platform | Folder |
 | :--- | :--- |
@@ -301,15 +301,17 @@ With no path, `new Antopus()` (and `npx antopus`) stores data in `default.db` in
 | macOS | `~/Library/Application Support/antopus` |
 | Linux, Android (Termux) | `$XDG_DATA_HOME/antopus`, default `~/.local/share/antopus` |
 
+`.arifdb` is the recommended extension, but any file name works: a database is recognised by its content. A file written by 0.2.x is upgraded to the current format the first time it is opened, and the old file is kept next to it as `<file>.v1.bak`.
+
 Set `ANTOPUS_HOME` to use another folder. Explicit paths and `':memory:'` are never affected. `defaultDataDir()` and `defaultDatabasePath()` are exported if your app needs the same location.
 
 Deleted data is reused for new writes, but the file never shrinks by itself. Close the database and compact it:
 
 ```bash
-npx antopus compact ./mydata.db
+npx antopus compact ./mydata.arifdb
 ```
 ```typescript
-await Antopus.compact('./mydata.db'); // → { before, after } in bytes
+await Antopus.compact('./mydata.arifdb'); // → { before, after } in bytes
 ```
 
 </details>
@@ -346,7 +348,7 @@ A web server, a worker and Studio can all open the same database at once:
 - **Reads are consistent.** A query that overlaps another process's commit or checkpoint is re-run, so it never sees half a transaction.
 
 ```typescript
-const db = new Antopus({ path: './app.db', synchronous: 'normal', busyTimeout: 10_000 });
+const db = new Antopus({ path: './app.arifdb', synchronous: 'normal', busyTimeout: 10_000 });
 await db.refresh(); // happens automatically before every statement; call it to update early
 ```
 
@@ -555,14 +557,14 @@ A built-in web console to browse tables, edit cells inline, run SQL, try search 
 
 ```bash
 npx antopus                              # the default database
-npx antopus ./app.db                     # any file
-npx antopus studio ./app.db --port 8080
+npx antopus ./app.arifdb                     # any file
+npx antopus studio ./app.arifdb --port 8080
 ```
 
 Or start it with your app:
 
 ```typescript
-const db = new Antopus({ path: './app.db', studio: true });   // http://localhost:5555, or studio: { port: 8080 }
+const db = new Antopus({ path: './app.arifdb', studio: true });   // http://localhost:5555, or studio: { port: 8080 }
 ```
 
 Studio can stay open while your app runs. Tables and rows your app writes show up without a restart.

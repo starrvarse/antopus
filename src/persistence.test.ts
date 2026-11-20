@@ -25,6 +25,7 @@ describe('File-backed persistence', () => {
 
     const buf = fs.readFileSync(file);
     assert.strictEqual(buf.subarray(0, 8).toString(), 'ANTOPUS1');
+    assert.strictEqual(buf.readUInt32LE(8), 2, 'format version 2');
     assert.notStrictEqual(buf.readUInt32LE(12), 0, 'catalog root pointer must be set');
   });
 

@@ -14,11 +14,19 @@ import { OrmClient, OrmEngine, OrmHost, createClient } from './orm/client.js';
 import type { SchemaDef } from './orm/schema.js';
 import { StudioServer, StudioOptions } from './studio/server.js';
 import { BlobStorage, StorageEngine } from './blob/storage.js';
-import { defaultDatabasePath } from './paths.js';
+import { adoptDefaultDatabase } from './paths.js';
+import { upgradeIfNeeded } from './storage/upgrade.js';
+import { FLAG_ENCRYPTED } from './storage/constants.js';
+import { FORMAT_VERSION, SIGNATURE } from './identity.js';
+import { VERSION } from './version.js';
 import { SearchEngine } from './search/engine.js';
 
 export interface AntopusOptions {
-  /** File path or ':memory:'. Defaults to default.db in the per-user data folder (see defaultDataDir). */
+  /**
+   * File path or ':memory:'. Defaults to default.arifdb in the per-user data folder (see
+   * defaultDataDir). `.arifdb` is the recommended extension, but any path is used as given: a
+   * database is recognised by what is in the file, not by its name.
+   */
   path?: string;
   studio?: boolean | StudioOptions; // Opt-in: run the Studio admin console (off by default). Unauthenticated local tool — see StudioOptions.
   bufferPoolSize?: number; // Number of 4KB pages in memory cache (default 16384 = 64MB)
@@ -35,6 +43,21 @@ export interface AntopusOptions {
 }
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+/** What db.about() returns */
+export interface AboutInfo {
+  name: 'Antopus';
+  /** Package version */
+  version: string;
+  /** The Antopus signature line */
+  signature: string;
+  /** On-disk format this code writes (database header and log) */
+  formatVersion: number;
+  /** The database file, or ':memory:' */
+  path: string;
+  /** Whether the database file is encrypted */
+  encrypted: boolean;
+}
 
 /**
  * Antopus: Fast, Zero-Dependency, Embedded Relational & Document Database in Pure TypeScript.
@@ -63,7 +86,8 @@ export class Antopus {
 
   constructor(options?: string | AntopusOptions) {
     const opts: AntopusOptions = typeof options === 'string' ? { path: options } : options ?? {};
-    this.path = opts.path ?? defaultDatabasePath();
+    // The default file was called default.db before 0.3.0; it is renamed on first use
+    this.path = opts.path ?? adoptDefaultDatabase();
 
     if (this.path === ':memory:') {
       this.vfs = new MemoryVFS();
@@ -93,7 +117,9 @@ export class Antopus {
         leave: () => log.unlock(),
       });
     }
-    const catalog = new Catalog(bpm);
+    const dbPath = this.path;
+    const vfs = this.vfs;
+    const catalog = new Catalog(bpm, this.path);
     this.catalog = catalog;
     this.rls = new RLSEngine();
     // Statements wait for initialization (so search indexes are listening before any write) and
@@ -112,6 +138,9 @@ export class Antopus {
     txm.onRollback(() => search.reload());
 
     this.initPromise = (async () => {
+      // A file written by 0.2.x (format v1) is upgraded first, under the write lock: its log is
+      // recovered with the v1 rules, a backup is kept as "<file>.v1.bak", then it is stamped v2
+      if (log instanceof FileWal) await upgradeIfNeeded(dbPath, log, vfs);
       // Recovery: committed transactions still in the log are copied into the file first
       if (log instanceof FileWal && log.hasCommittedPages) await txm.exclusive(() => bpm.checkpoint());
       await txm.transact(async () => {
@@ -283,6 +312,22 @@ export class Antopus {
   async getTableSchema(name: string): Promise<TableSchema | undefined> {
     await this.sync();
     return this.catalog.getTable(name);
+  }
+
+  /**
+   * What this database is and who made the engine: name, package version, the signature line,
+   * the file format, the path, and whether the file is encrypted (known once it has been opened;
+   * await db.initPromise first if you call this right after the constructor).
+   */
+  about(): AboutInfo {
+    return {
+      name: 'Antopus',
+      version: VERSION,
+      signature: SIGNATURE,
+      formatVersion: FORMAT_VERSION,
+      path: this.path,
+      encrypted: (this.catalog.headerFlags & FLAG_ENCRYPTED) !== 0,
+    };
   }
 
   getRLSEngine(): RLSEngine {
@@ -506,6 +551,9 @@ export * from './parser/sql.js';
 export * from './blob/storage.js';
 export * from './blob/http.js';
 export * from './paths.js';
+export * from './identity.js';
+export { VERSION } from './version.js';
+export { FormatError } from './storage/header.js';
 export * from './search/engine.js';
 export * from './search/analyzer.js';
 export * from './search/http.js';
