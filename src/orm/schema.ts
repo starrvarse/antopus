@@ -33,6 +33,24 @@ export interface FieldConfig {
   bucket?: string;
   /** The value is stored encrypted; `lookup` also stores a keyed fingerprint so equal values can be found */
   encrypted?: { lookup: boolean };
+  /** Checked on every write (schema strings: min(n) max(n) email url regex(/.../)) */
+  validate?: FieldValidation;
+  /**
+   * Text to embed for semantic search (schema keyword `embed`). Recorded now; the vectors are
+   * made once an embedder is configured (the `ai` option).
+   */
+  embed?: boolean;
+}
+
+/** Checks a value must pass before it is written */
+export interface FieldValidation {
+  /** Strings: at least this many characters; numbers: at least this value */
+  min?: number;
+  /** Strings: at most this many characters; numbers: at most this value */
+  max?: number;
+  email?: boolean;
+  url?: boolean;
+  regex?: RegExp;
 }
 
 /** A stored file (the content lives in blob storage) */

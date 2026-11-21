@@ -14,6 +14,8 @@ import { FileWal, LogChanges, MemoryLog, PageLog, StaleReadError, SyncMode, inst
 import { TransactionManager } from './storage/transactions.js';
 import { OrmClient, OrmEngine, OrmHost, createClient } from './orm/client.js';
 import type { SchemaDef } from './orm/schema.js';
+import { createSimpleDb, type SimpleDb } from './orm/simple.js';
+import type { CheckSchema, SimpleSchema } from './orm/simple-types.js';
 import { StudioServer, StudioOptions } from './studio/server.js';
 import { BlobStorage, StorageEngine } from './blob/storage.js';
 import { adoptDefaultDatabase } from './paths.js';
@@ -852,7 +854,13 @@ export class Antopus {
    * ```
    */
   orm<S extends SchemaDef>(schema: S): OrmClient<S> {
-    const host: OrmHost = {
+    const host = this.ormHost();
+    return createClient<S>(new OrmEngine(host, schema), host, undefined);
+  }
+
+  /** @internal What the ORM engines (builder and simple API) need from this database */
+  ormHost(): OrmHost {
+    return {
       catalog: this.catalog,
       executor: this.executor,
       storage: this.storage,
@@ -862,7 +870,6 @@ export class Antopus {
       hasSelectPolicy: table => (this.rls.listPolicies(table)[0]?.policies ?? []).some(p => p.actions.includes('SELECT')),
       fieldKeys: () => this.fieldKeys(),
     };
-    return createClient<S>(new OrmEngine(host, schema), host, undefined);
   }
 
   /** Whether the caller is inside a transaction */
@@ -1094,6 +1101,30 @@ export class Antopus {
 }
 
 /**
+ * Open a database with the simple API. Returns at once; the first call waits until the
+ * database is open and matches the schema (a bad schema or a wrong key is reported by that
+ * call, and by db.ready).
+ *
+ * ```ts
+ * const db = antopus('./shop.arifdb', {
+ *   User: { email: 'string unique', name: 'string?', posts: 'Post[]' },
+ *   Post: { title: 'string search', views: 'int = 0', author: 'User' },
+ * });
+ * const ada = await db.user.add({ email: 'ada@x.io', posts: [{ title: 'Hello' }] });
+ * const posts = await db.post.where({ author: { email: 'ada@x.io' } }).with('author').sort('-views');
+ * ```
+ *
+ * @param path the database file (default: default.arifdb in the data folder), or ':memory:'
+ * @param schema models: fields as schema strings ('string unique', 'User', 'Post[]' ...) or t.* fields
+ * @param options the same options as new Antopus() (encryption, synchronous ...), without path
+ */
+export function antopus<const S extends SimpleSchema = {}>(path?: string, schema?: S & CheckSchema<S>, options: Omit<AntopusOptions, 'path'> = {}): SimpleDb<S> {
+  if (path !== undefined && typeof path !== 'string') throw new TypeError('antopus(path, schema, options): path must be a string (or left out for the default file)');
+  const db = new Antopus({ ...options, ...(path !== undefined ? { path } : {}) });
+  return createSimpleDb(db, db.ormHost(), schema) as SimpleDb<S>;
+}
+
+/**
  * A statement prepared with db.prepare(sql): parsed once, run as often as needed.
  */
 export class PreparedStatement<T = Record<string, any>> {
@@ -1184,5 +1215,12 @@ export { t, Field, Relation } from './orm/schema.js';
 export type * from './orm/schema.js';
 export { OrmError, ModelClient } from './orm/client.js';
 export type { OrmClient, OrmErrorCode } from './orm/client.js';
+export { sqlTemplate } from './orm/simple.js';
+export type { SimpleDb, SimpleDbBase, SimpleModel, Query, FindOptions, UpsertInput } from './orm/simple.js';
+export type {
+  Json, FieldSpec, ModelSpec, SimpleSchema, SimpleRow, AddInput, SetInput, Filter, FilterOps, FieldFilter, WithPath, WithResult, Selected,
+  SortKey, SelectKey, IdOrUnique, LinkInput, ListInput, LinkRef, UniqueRef, NumberOp, HistoryEntry, PkOf, CheckSchema, TypeWord,
+} from './orm/simple-types.js';
+export { RESERVED_MODEL_NAMES } from './orm/simple-schema.js';
 export { parseGeoPoint, haversine, geohashEncode, geohashDecode } from './search/geo.js';
 export type { GeoPoint } from './search/geo.js';

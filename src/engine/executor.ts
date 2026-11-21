@@ -1,7 +1,7 @@
 import { Catalog, TableIndex, TableSchema } from './catalog.js';
 import { DEFAULT_SQL_LIMITS, PlanRow, QueryEngine, SqlLimits, truth } from './query.js';
 import { RecordCodec, Value } from '../storage/record.js';
-import { BTreeKey } from '../btree/btree.js';
+import { BTreeKey, compareKeys } from '../btree/btree.js';
 import {
   ASTStatement,
   CreateIndexStatement,
@@ -1173,6 +1173,161 @@ export class QueryExecutor {
     return n;
   }
 
+  // ---------- Reads for the ORM ----------
+  // The ORM tests every row against its own filter, so these only have to find the right rows
+  // cheaply; each applies the SELECT policy like a statement would, and waits for setup and
+  // reads one consistent state like execute() does.
+
+  private ormRead<T>(fn: () => Promise<T>): Promise<T> {
+    return (async () => {
+      await this.ready();
+      await this.catalog.init();
+      return this.consistentRead(fn);
+    })();
+  }
+
+  /**
+   * @internal Rows whose `column` holds one of `values`, found through the primary key or an
+   * index in one pass (keys in order, leaf by leaf), in primary-key order. Null when the column
+   * is neither the primary key nor indexed.
+   */
+  rowsByValues(tableName: string, column: string, values: unknown[], securityContext?: any): Promise<Row[] | null> {
+    return this.ormRead(async () => {
+      const table = this.requireTable(tableName);
+      const pk = table.primaryKeyCol;
+      const index = column === pk ? null : table.indexes.get(column);
+      if (column !== pk && !index) return null;
+      let pks: BTreeKey[] = [];
+      const usable = (k: unknown): k is BTreeKey => (typeof k === 'number' && !Number.isNaN(k)) || typeof k === 'string';
+      if (!index) {
+        for (const v of values) {
+          const k = this.coerce(table, pk, v);
+          if (usable(k)) pks.push(k);
+        }
+      } else if (index.isUnique) {
+        const keys = [...new Set(values.map(v => this.indexKey(table, column, v)).filter(usable))].sort(compareKeys);
+        const found = keys.length > 1 ? await index.btree.getMany(keys) : await Promise.all(keys.map(k => index.btree.get(k)));
+        for (const raw of found) if (raw) pks.push(this.decodeUniquePk(table, raw) as BTreeKey);
+      } else {
+        // Many values each matching many rows: reading the table is cheaper than the lookups
+        const expected = values.length * (await this.engine.estimateMatches(index));
+        if (expected > (await table.btree.count()) / 3) return null;
+        const seen = new Set<string>();
+        for (const v of values) {
+          if (v === null || v === undefined) continue;
+          const prefix = indexValuePart(this.coerce(table, column, v), index.sortable) + '\u0000';
+          if (seen.has(prefix)) continue;
+          seen.add(prefix);
+          for await (const entry of index.btree.scan(prefix, undefined, { keysOnly: false })) {
+            if (typeof entry.key !== 'string' || !entry.key.startsWith(prefix)) break;
+            const key = RecordCodec.decode(entry.value)[0];
+            if (usable(key)) pks.push(key);
+          }
+        }
+      }
+      pks = pks.sort(compareKeys).filter((k, i) => i === 0 || compareKeys(pks[i - 1], k) !== 0);
+      const check = this.rls.restricts(table.name, 'SELECT', securityContext);
+      const rows: Row[] = [];
+      const BATCH = 512;
+      for (let at = 0; at < pks.length; at += BATCH) {
+        const batch = pks.slice(at, at + BATCH);
+        const raws = batch.length > 1 ? await table.btree.getMany(batch) : [await table.btree.get(batch[0])];
+        for (const raw of raws) {
+          if (!raw) continue;
+          const row = this.deserializeRow(table, raw);
+          if (check && !this.rls.authorize(table.name, 'SELECT', securityContext, row)) continue;
+          rows.push(row);
+        }
+      }
+      return rows;
+    });
+  }
+
+  /**
+   * @internal Walk a table in primary-key order and keep the rows `keep` accepts, stopping once
+   * `limit` rows are kept.
+   */
+  scanRows(tableName: string, keep: (row: Row) => boolean, opts: { limit?: number; direction?: 'ASC' | 'DESC' } = {}, securityContext?: any): Promise<Row[]> {
+    return this.ormRead(async () => {
+      const table = this.requireTable(tableName);
+      const check = this.rls.restricts(table.name, 'SELECT', securityContext);
+      const limit = opts.limit ?? Infinity;
+      const rows: Row[] = [];
+      if (limit <= 0) return rows;
+      const entries = opts.direction === 'DESC' ? table.btree.scanReverse() : table.btree.scan();
+      for await (const entry of entries) {
+        const row = this.deserializeRow(table, entry.value);
+        if (check && !this.rls.authorize(table.name, 'SELECT', securityContext, row)) continue;
+        if (!keep(row)) continue;
+        rows.push(row);
+        if (rows.length >= limit) break;
+      }
+      return rows;
+    });
+  }
+
+  /**
+   * @internal Rows in the order of an indexed column, read by walking the index: the first
+   * `wanted` rows `keep` accepts, plus every further row that ties with the last of them (so the
+   * caller can break ties its own way). Null when the index cannot give that order (see
+   * orderedByIndex): then the caller sorts.
+   */
+  rowsInIndexOrder(tableName: string, column: string, direction: 'ASC' | 'DESC', wanted: number, keep: (row: Row) => boolean, securityContext?: any): Promise<Row[] | null> {
+    return this.ormRead(async () => {
+      const table = this.requireTable(tableName);
+      if (column === table.primaryKeyCol) return null;
+      const index = await this.orderIndex(table, [], { column, direction }, wanted);
+      if (!index) return null;
+      const partial = (await index.btree.count()) !== (await table.btree.count());
+      const check = this.rls.restricts(table.name, 'SELECT', securityContext);
+      const rows: Row[] = [];
+      if (wanted <= 0) return rows;
+      const entries = direction === 'DESC' ? index.btree.scanReverse() : index.btree.scan();
+      try {
+        for await (const entry of entries) {
+          if (!index.isUnique && typeof entry.key === 'string' && entry.key.startsWith('h')) throw UNORDERED;
+          if (partial && (typeof entry.key !== 'string' || (entry.key[0] !== 'N' && entry.key[0] !== 's'))) throw UNORDERED;
+          const pk = index.isUnique ? this.decodeUniquePk(table, entry.value) : RecordCodec.decode(entry.value)[0];
+          if (typeof pk !== 'number' && typeof pk !== 'string') continue;
+          const raw = await table.btree.get(pk);
+          if (!raw) continue;
+          const row = this.deserializeRow(table, raw);
+          if (check && !this.rls.authorize(table.name, 'SELECT', securityContext, row)) continue;
+          if (!keep(row)) continue;
+          // Enough rows: only rows tying with the last one are still wanted
+          if (rows.length >= wanted && compareValues(row[column], rows[rows.length - 1][column]) !== 0) break;
+          rows.push(row);
+        }
+      } catch (err) {
+        if (err === UNORDERED) return null;
+        throw err;
+      }
+      if (partial && rows.length < wanted) return null;
+      return rows;
+    });
+  }
+
+  /**
+   * @internal The number of rows matching simple conditions, counted from an index or the keys
+   * without reading rows; null when the rows would have to be read (or a policy must see them).
+   */
+  countMatching(tableName: string, where: WhereClause[], securityContext?: any): Promise<number | null> {
+    return this.ormRead(async () => {
+      const table = this.requireTable(tableName);
+      if (this.rls.restricts(table.name, 'SELECT', securityContext)) return null;
+      if (where.length === 0) return table.btree.count();
+      return this.countByIndex(table, where);
+    });
+  }
+
+  /** @internal Entries in the index on a column (rows whose value is not NULL), or null without an index */
+  countIndexEntries(tableName: string, column: string): Promise<number | null> {
+    return this.ormRead(async () => {
+      const index = this.requireTable(tableName).indexes.get(column);
+      return index ? index.btree.count() : null;
+    });
+  }
+
   // ---------- Query planning ----------
 
   /**
@@ -1268,6 +1423,15 @@ export class QueryExecutor {
     for await (const entry of index.btree.scan(prefix)) {
       if (typeof entry.key !== 'string' || !entry.key.startsWith(prefix)) break;
       pks.push(RecordCodec.decode(entry.value)[0]);
+    }
+    // Keys in order (as a sortable index gives them) are read leaf by leaf
+    const keys = pks.filter((k): k is BTreeKey => (typeof k === 'number' && !Number.isNaN(k)) || typeof k === 'string');
+    if (keys.length > 1 && keys.length === pks.length && keys.every((k, n) => n === 0 || compareKeys(keys[n - 1], k) < 0)) {
+      // Small batches first: a reader that stops early (LIMIT) does not pay for rows it never takes
+      for (let at = 0, size = 16; at < keys.length; at += size, size = Math.min(size * 4, 512)) {
+        for (const raw of await table.btree.getMany(keys.slice(at, at + size))) if (raw) yield this.deserializeRow(table, raw);
+      }
+      return;
     }
     yield* this.lookupRows(table, pks);
   }

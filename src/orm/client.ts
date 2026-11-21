@@ -38,16 +38,20 @@ export interface OrmHost {
 type RawRow = Record<string, any>;
 type Ctx = unknown;
 
-interface FieldMeta extends FieldConfig {
+/** @internal */
+export interface FieldMeta extends FieldConfig {
   name: string;
   /** Encrypted fields with lookup: the column that holds the keyed fingerprint of the value */
   bidx?: string;
 }
 
+export type HistoryAction = 'add' | 'set' | 'remove' | 'restore';
+
 /** Suffix of the column holding the fingerprint (blind index) of an encrypted field */
 const BLIND_INDEX_SUFFIX = '__bidx';
 
-interface RelationMeta {
+/** @internal */
+export interface RelationMeta {
   name: string;
   kind: RelationKind;
   target: string;
@@ -59,7 +63,8 @@ interface RelationMeta {
   join?: { table: string; self: 'a' | 'b'; other: 'a' | 'b' };
 }
 
-interface ModelMeta {
+/** @internal */
+export interface ModelMeta {
   name: string;
   table: string;
   pk: string;
@@ -75,13 +80,60 @@ interface ModelMeta {
   searchIndex: string | null;
   /** Whether any field is stored encrypted (the field keys are then needed) */
   hasEncrypted: boolean;
+  /** Soft delete: the date column set by a removal; such records are hidden from reads */
+  softDelete: string | null;
+  /** Every change is appended to the history table */
+  history: boolean;
+  /** Expiry column: records whose date has passed are hidden from reads */
+  ttl: string | null;
 }
+
+/** @internal Per-model options beyond the fields (the simple API's $softDelete, $history, $ttl) */
+export interface ModelOptions {
+  softDelete?: boolean;
+  history?: boolean;
+  ttl?: string;
+}
+
+/** Column a soft delete sets */
+export const SOFT_DELETE_COLUMN = 'deletedAt';
+/** Table every change of a model with history is appended to */
+export const HISTORY_TABLE = '_antopus_history';
+
+/**
+ * @internal Put on a where object (top level) to also see records reads normally hide:
+ * 'deleted' shows soft-deleted ones (withDeleted), 'all' also expired ones (integrity work).
+ */
+export const SHOW_HIDDEN: unique symbol = Symbol('antopus.showHidden');
 
 const MODEL_NAME = /^[A-Za-z][A-Za-z0-9_]{0,62}$/;
 const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 const FILTER_KEYS = new Set(['equals', 'not', 'in', 'notIn', 'lt', 'lte', 'gt', 'gte', 'contains', 'startsWith', 'endsWith', 'mode', 'has']);
-/** IN lists up to this size become one index lookup per value; longer ones a scan */
-const MAX_IN_LOOKUPS = 500;
+
+/** Values a column must hold for a row to match (from an IN list or a relation filter) */
+interface Hint {
+  column: string;
+  values: unknown[];
+}
+
+interface Pushdown {
+  clauses: WhereClause[];
+  params: unknown[];
+  inLookup?: Hint;
+  /** The clauses say everything the filter says */
+  exact: boolean;
+}
+
+interface ReadPlan {
+  /** The whole filter, plus what reads hide (soft-deleted, expired) */
+  test: (row: RawRow) => boolean;
+  hidden: boolean;
+  pd: Pushdown;
+  /** An equality on the primary key or an index narrows the rows */
+  lookup: boolean;
+  /** The shortest list of values an indexed column must hold, if any */
+  best: Hint | null;
+}
 
 const SQL_TYPES: Record<string, string> = {
   id: 'INTEGER', uuid: 'TEXT', string: 'TEXT', text: 'TEXT', enum: 'TEXT', int: 'INTEGER', float: 'REAL',
@@ -90,13 +142,15 @@ const SQL_TYPES: Record<string, string> = {
 
 // ---------- Schema analysis ----------
 
-function analyze(schema: SchemaDef): Map<string, ModelMeta> {
+function analyze(schema: SchemaDef, options: Record<string, ModelOptions> = {}): Map<string, ModelMeta> {
   const models = new Map<string, ModelMeta>();
   for (const [name, def] of Object.entries(schema)) {
     if (!MODEL_NAME.test(name)) throw new OrmError('SCHEMA', `Invalid model name "${name}" (letters, digits and _; starting with a letter)`);
+    const opts = Object.prototype.hasOwnProperty.call(options, name) ? options[name] : {};
     const meta: ModelMeta = {
       name, table: name, pk: '', pkKind: 'id', fields: new Map(), relations: new Map(), fks: new Map(),
       incoming: [], uniqueColumns: new Set(), searchIndex: null, hasEncrypted: false,
+      softDelete: opts.softDelete ? SOFT_DELETE_COLUMN : null, history: opts.history === true, ttl: opts.ttl ?? null,
     };
     for (const [key, value] of Object.entries(def)) {
       if (!FIELD_NAME.test(key)) throw new OrmError('SCHEMA', `Invalid field name "${name}.${key}"`);
@@ -137,6 +191,12 @@ function analyze(schema: SchemaDef): Map<string, ModelMeta> {
       }
     }
     if (!meta.pk) throw new OrmError('SCHEMA', `Model ${name} needs a primary key: add id: t.id() or id: t.uuid()`);
+    for (const column of [meta.softDelete, meta.ttl]) {
+      if (column === null) continue;
+      const f = meta.fields.get(column);
+      if (!f || f.kind !== 'date') throw new OrmError('SCHEMA', `Model ${name} needs a date field "${column}" for ${column === meta.ttl ? '$ttl' : '$softDelete'}`);
+      if (column === meta.softDelete && !f.optional) throw new OrmError('SCHEMA', `${name}.${column} must be optional ('date?'): it is empty until the record is removed`);
+    }
     for (const f of meta.fields.values()) {
       if (f.bidx && (meta.fields.has(f.bidx) || meta.relations.has(f.bidx))) {
         throw new OrmError('SCHEMA', `${name}.${f.name} with lookup needs the column ${f.bidx}, which is already a field`);
@@ -204,8 +264,50 @@ function deepEqual(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-/** A value as it is stored (dates as milliseconds) */
+/** A value as it is stored (dates as milliseconds), after the field's checks */
 function toStorage(model: string, f: FieldMeta, value: unknown): unknown {
+  const stored = convertValue(model, f, value);
+  if (f.validate && stored !== null && stored !== undefined) validateValue(model, f, stored);
+  return stored;
+}
+
+/** Longest value the email and url checks look at (longer ones fail without being scanned) */
+const MAX_CHECKED_LENGTH = 2048;
+const EMAIL = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
+
+/** The checks of a field (min, max, email, url, regex) */
+function validateValue(model: string, f: FieldMeta, value: unknown): void {
+  const v = f.validate!;
+  const secret = f.encrypted || f.kind === 'password';
+  const fail = (expected: string): never => {
+    throw new OrmError('VALIDATION', `Invalid value for ${model}.${f.name}: expected ${expected}, got ${secret ? 'something else' : JSON.stringify(value)}`);
+  };
+  if (typeof value === 'string') {
+    const length = value.length;
+    if (v.min !== undefined && length < v.min) fail(`at least ${v.min} characters`);
+    if (v.max !== undefined && length > v.max) fail(`at most ${v.max} characters`);
+    if (v.email && (length > 254 || !EMAIL.test(value))) fail('an email address');
+    if (v.url) {
+      let ok = false;
+      if (length <= MAX_CHECKED_LENGTH) {
+        try {
+          const url = new URL(value);
+          ok = url.protocol === 'http:' || url.protocol === 'https:';
+        } catch {}
+      }
+      if (!ok) fail('an http or https URL');
+    }
+    if (v.regex) {
+      v.regex.lastIndex = 0;
+      if (!v.regex.test(value)) fail(`text matching ${v.regex}`);
+    }
+  } else if (typeof value === 'number') {
+    if (v.min !== undefined && value < v.min) fail(`at least ${v.min}`);
+    if (v.max !== undefined && value > v.max) fail(`at most ${v.max}`);
+  }
+}
+
+function convertValue(model: string, f: FieldMeta, value: unknown): unknown {
   const where = `${model}.${f.name}`;
   if (value === null || value === undefined) {
     if (!f.optional) throw new OrmError('VALIDATION', `${where} cannot be null`);
@@ -281,8 +383,10 @@ function translateDbError(err: unknown, meta: ModelMeta, table: TableSchema | un
   if (unique) {
     const column = unique[2] ? [...(table?.indexes.values() ?? [])].find(i => i.name === unique[2])?.column ?? unique[2] : meta.pk;
     const encrypted = [...meta.fields.values()].find(f => f.bidx === column);
-    if (encrypted) throw new OrmError('UNIQUE', `Unique constraint failed on ${meta.name}.${encrypted.name} (the value is taken)`);
-    throw new OrmError('UNIQUE', `Unique constraint failed on ${meta.name}.${column} (value ${JSON.stringify(unique[1] ?? unique[3])} is taken)`);
+    // Soft-deleted records keep their values, unique ones included
+    const hint = meta.softDelete ? '; a removed record may hold it: restore it, or remove it for good with { hard: true }' : '';
+    if (encrypted) throw new OrmError('UNIQUE', `Unique constraint failed on ${meta.name}.${encrypted.name} (the value is taken${hint})`);
+    throw new OrmError('UNIQUE', `Unique constraint failed on ${meta.name}.${column} (value ${JSON.stringify(unique[1] ?? unique[3])} is taken${hint})`);
   }
   throw err;
 }
@@ -294,8 +398,8 @@ export class OrmEngine {
   readonly models: Map<string, ModelMeta>;
   readonly ready: Promise<void>;
 
-  constructor(private host: OrmHost, schema: SchemaDef) {
-    this.models = analyze(schema);
+  constructor(private host: OrmHost, schema: SchemaDef, options: Record<string, ModelOptions> = {}) {
+    this.models = analyze(schema, options);
     this.ready = (async () => {
       await host.ready();
       await host.transaction(() => this.sync());
@@ -393,6 +497,20 @@ export class OrmEngine {
       for (const column of ['a', 'b']) {
         await executor.execute({ type: 'CREATE_INDEX', indexName: `idx_${name}_${column}`, tableName: name, column, isUnique: false, ifNotExists: true } as ASTStatement);
       }
+    }
+
+    // The history of models with $history
+    if ([...this.models.values()].some(m => m.history) && !catalog.getTable(HISTORY_TABLE)) {
+      await catalog.createTable(HISTORY_TABLE, [
+        { name: 'id', type: 'INTEGER', isPrimaryKey: true, isAutoIncrement: true },
+        { name: 'model', type: 'TEXT', isNotNull: true },
+        { name: 'ref', type: 'TEXT', isNotNull: true },
+        { name: 'action', type: 'TEXT', isNotNull: true },
+        { name: 'data', type: 'JSON' },
+        { name: 'changed', type: 'JSON' },
+        { name: 'at', type: 'INTEGER', isNotNull: true },
+      ]);
+      await executor.execute({ type: 'CREATE_INDEX', indexName: `idx_${HISTORY_TABLE}_ref`, tableName: HISTORY_TABLE, column: 'ref', isUnique: false, ifNotExists: true } as ASTStatement);
     }
 
     // Buckets for file fields
@@ -578,6 +696,17 @@ export class OrmEngine {
    * relation filter), so testing rows afterwards needs no I/O.
    */
   async compileWhere(meta: ModelMeta, where: Record<string, any> | undefined, ctx: Ctx): Promise<(row: RawRow) => boolean> {
+    return this.compileFilter(meta, where, ctx, null);
+  }
+
+  /**
+   * compileWhere that also notes, in `hints`, values a column must hold for a row to match,
+   * learnt while resolving relation filters that every match must pass (top level and AND, not
+   * OR/NOT): a belongsTo filter leaves the foreign keys it matched, a list filter (some) the
+   * primary keys of the records that have such related records. Reads use them to look rows up
+   * through the foreign-key index or the primary key instead of reading the whole table.
+   */
+  private async compileFilter(meta: ModelMeta, where: Record<string, any> | undefined, ctx: Ctx, hints: Hint[] | null): Promise<(row: RawRow) => boolean> {
     if (!where) return () => true;
     if (!isPlainObject(where)) throw new OrmError('VALIDATION', `where must be an object`);
     const keys = await this.keysFor(meta);
@@ -585,16 +714,16 @@ export class OrmEngine {
     for (const [key, cond] of Object.entries(where)) {
       if (cond === undefined) continue;
       if (key === 'AND') {
-        const parts = await Promise.all((Array.isArray(cond) ? cond : [cond]).map(w => this.compileWhere(meta, w, ctx)));
+        const parts = await Promise.all((Array.isArray(cond) ? cond : [cond]).map(w => this.compileFilter(meta, w, ctx, hints)));
         tests.push(row => parts.every(p => p(row)));
       } else if (key === 'OR') {
-        const parts = await Promise.all((cond as any[]).map(w => this.compileWhere(meta, w, ctx)));
+        const parts = await Promise.all((cond as any[]).map(w => this.compileFilter(meta, w, ctx, null)));
         tests.push(row => parts.some(p => p(row)));
       } else if (key === 'NOT') {
-        const parts = await Promise.all((Array.isArray(cond) ? cond : [cond]).map(w => this.compileWhere(meta, w, ctx)));
+        const parts = await Promise.all((Array.isArray(cond) ? cond : [cond]).map(w => this.compileFilter(meta, w, ctx, null)));
         tests.push(row => !parts.some(p => p(row)));
       } else if (meta.relations.has(key)) {
-        tests.push(await this.relationTest(meta, meta.relations.get(key)!, cond, ctx));
+        tests.push(await this.relationTest(meta, meta.relations.get(key)!, cond, ctx, hints));
       } else if (meta.fields.get(key)?.kind === 'password') {
         throw new OrmError('VALIDATION', `${meta.name}.${key} is a password and cannot be used in a filter; check it with verifyPassword()`);
       } else if (meta.fields.get(key)?.encrypted) {
@@ -607,6 +736,8 @@ export class OrmEngine {
         throw new OrmError('VALIDATION', `Unknown field "${key}" in where for ${meta.name}`);
       }
     }
+    if (tests.length === 0) return () => true;
+    if (tests.length === 1) return tests[0];
     return row => tests.every(t => t(row));
   }
 
@@ -629,13 +760,19 @@ export class OrmEngine {
       const inner = this.scalarTest(f, column, isPlainObject(c.not) && f?.kind !== 'json' ? { ...c.not, ...(insensitive ? { mode: 'insensitive' } : {}) } : c.not);
       tests.push(v => !inner({ [column]: v }));
     }
-    if (c.in !== undefined) {
-      const list = (comparable(f, c.in) as unknown[]).map(norm);
-      tests.push(v => list.some(x => deepEqual(norm(v), x)));
-    }
+    // A list of plain values is a set: one lookup per row instead of a walk through the list
+    const member = (values: unknown): ((v: unknown) => boolean) => {
+      const list = (comparable(f, values) as unknown[]).map(norm);
+      if (list.every(x => typeof x === 'string' || typeof x === 'boolean' || (typeof x === 'number' && !Number.isNaN(x)))) {
+        const set = new Set(list);
+        return v => set.has(norm(v));
+      }
+      return v => list.some(x => deepEqual(norm(v), x));
+    };
+    if (c.in !== undefined) tests.push(member(c.in));
     if (c.notIn !== undefined) {
-      const list = (comparable(f, c.notIn) as unknown[]).map(norm);
-      tests.push(v => !list.some(x => deepEqual(norm(v), x)));
+      const has = member(c.notIn);
+      tests.push(v => !has(v));
     }
     for (const op of ['lt', 'lte', 'gt', 'gte'] as const) {
       if (c[op] === undefined) continue;
@@ -659,9 +796,11 @@ export class OrmEngine {
     return row => tests.every(t => t(row[column]));
   }
 
-  private async relationTest(meta: ModelMeta, rel: RelationMeta, cond: any, ctx: Ctx): Promise<(row: RawRow) => boolean> {
+
+  private async relationTest(meta: ModelMeta, rel: RelationMeta, cond: any, ctx: Ctx, hints: Hint[] | null): Promise<(row: RawRow) => boolean> {
     const target = this.model(rel.target);
-    const pkSet = async (where: any) => new Set((await this.queryRows(target, where, ctx)).map(r => key(r[target.pk])));
+    // Matching records of the target, by primary key (key() form -> the key itself)
+    const pkMap = async (where: any) => new Map((await this.queryRows(target, where, ctx)).map(r => [key(r[target.pk]), r[target.pk]] as const));
 
     if (rel.kind === 'belongsTo') {
       const { is, isNot } = toOneFilter(cond);
@@ -669,14 +808,15 @@ export class OrmEngine {
       if (is !== undefined) {
         if (is === null) tests.push(row => row[rel.fk!] === null || row[rel.fk!] === undefined);
         else {
-          const ids = await pkSet(is);
+          const ids = await pkMap(is);
+          hints?.push({ column: rel.fk!, values: [...ids.values()] });
           tests.push(row => ids.has(key(row[rel.fk!])));
         }
       }
       if (isNot !== undefined) {
         if (isNot === null) tests.push(row => row[rel.fk!] !== null && row[rel.fk!] !== undefined);
         else {
-          const ids = await pkSet(isNot);
+          const ids = await pkMap(isNot);
           tests.push(row => !ids.has(key(row[rel.fk!])));
         }
       }
@@ -684,14 +824,14 @@ export class OrmEngine {
     }
 
     // Parents (by primary key) that have at least one related record matching `where`
-    const parentsWith = async (where: any): Promise<Set<string>> => {
+    const parentsWith = async (where: any): Promise<Map<string, unknown>> => {
       if (rel.join) {
         const ids = (await this.queryRows(target, where, ctx)).map(r => r[target.pk]);
         const links = await this.linksFor(rel, 'other', ids);
-        return new Set(links.map(l => key(l[rel.join!.self])));
+        return new Map(links.map(l => [key(l[rel.join!.self]), l[rel.join!.self]] as const));
       }
       const rows = await this.queryRows(target, where, ctx);
-      return new Set(rows.map(r => key(r[rel.fk!])));
+      return new Map(rows.filter(r => r[rel.fk!] !== null && r[rel.fk!] !== undefined).map(r => [key(r[rel.fk!]), r[rel.fk!]] as const));
     };
 
     if (rel.kind === 'hasOne') {
@@ -699,6 +839,7 @@ export class OrmEngine {
       const tests: ((row: RawRow) => boolean)[] = [];
       if (is !== undefined) {
         const set = await parentsWith(is ?? {});
+        if (is !== null) hints?.push({ column: meta.pk, values: [...set.values()] });
         tests.push(is === null ? row => !set.has(key(row[meta.pk])) : row => set.has(key(row[meta.pk])));
       }
       if (isNot !== undefined) {
@@ -712,6 +853,7 @@ export class OrmEngine {
     const tests: ((row: RawRow) => boolean)[] = [];
     if (cond.some !== undefined) {
       const set = await parentsWith(cond.some);
+      hints?.push({ column: meta.pk, values: [...set.values()] });
       tests.push(row => set.has(key(row[meta.pk])));
     }
     if (cond.none !== undefined) {
@@ -729,10 +871,10 @@ export class OrmEngine {
    * Conditions the executor can use to narrow its scan (primary key / index lookups and
    * ranges). Rows are still tested against the full filter afterwards.
    */
-  private pushdown(meta: ModelMeta, where: Record<string, any> | undefined, keys: FieldKeys | null): { clauses: WhereClause[]; params: unknown[]; inLookup?: { column: string; values: unknown[] }; exact: boolean } {
+  private pushdown(meta: ModelMeta, where: Record<string, any> | undefined, keys: FieldKeys | null): Pushdown {
     const clauses: WhereClause[] = [];
     const params: unknown[] = [];
-    let inLookup: { column: string; values: unknown[] } | undefined;
+    let inLookup: Hint | undefined;
     let exact = true;
     const table = this.host.catalog.getTable(meta.table);
     const visit = (w: Record<string, any> | undefined) => {
@@ -783,7 +925,7 @@ export class OrmEngine {
           }
         }
         const indexed = k === meta.pk || table?.indexes.has(k);
-        if (Array.isArray(cond.in) && indexed && !inLookup && cond.in.length <= MAX_IN_LOOKUPS && cond.in.every(primitive)) {
+        if (Array.isArray(cond.in) && indexed && (!inLookup || cond.in.length < inLookup.values.length) && cond.in.every(primitive)) {
           inLookup = { column: k, values: comparable(f, cond.in) as unknown[] };
           used = true;
         }
@@ -795,34 +937,86 @@ export class OrmEngine {
     return { clauses, params, inLookup, exact: exact && !inLookup };
   }
 
-  /** Records matching a filter (row-level security applied with ctx), unsorted */
-  async queryRows(meta: ModelMeta, where: Record<string, any> | undefined, ctx: Ctx, stream?: { take?: number; skip?: number; direction?: 'ASC' | 'DESC' }): Promise<RawRow[]> {
-    const test = await this.compileWhere(meta, where, ctx);
-    const { clauses, params, inLookup, exact } = this.pushdown(meta, where, await this.keysFor(meta));
-    let rows: RawRow[];
-    if (inLookup) {
-      const seen = new Set<string>();
-      rows = [];
-      for (const value of inLookup.values) {
-        for (const row of await this.select(meta, [...clauses, { column: inLookup.column, operator: '=', value: '?' }], [...params, value], ctx)) {
-          const k = key(row[meta.pk]);
-          if (!seen.has(k)) {
-            seen.add(k);
-            rows.push(row);
-          }
-        }
-      }
-    } else if (stream && exact) {
-      // Fully handled by the executor: it can stop early
-      rows = await this.select(meta, clauses, params, ctx, {
-        orderBy: { column: meta.pk, direction: stream.direction ?? 'ASC' },
-        ...(stream.take !== undefined ? { limit: stream.take } : {}),
-        ...(stream.skip ? { offset: stream.skip } : {}),
-      });
-    } else {
-      rows = await this.select(meta, clauses, params, ctx);
+  /**
+   * What reads of a model normally leave out: soft-deleted records and records whose expiry
+   * date has passed. SHOW_HIDDEN on the where object shows them ('deleted': soft-deleted ones;
+   * 'all': both, for integrity work that must see every record).
+   */
+  private hiding(meta: ModelMeta, where: Record<string, any> | undefined): { deleted: boolean; expired: boolean } {
+    const show = where?.[SHOW_HIDDEN as any];
+    return {
+      deleted: meta.softDelete !== null && show !== 'deleted' && show !== 'all',
+      expired: meta.ttl !== null && show !== 'all',
+    };
+  }
+
+  private hiddenTest(meta: ModelMeta, where: Record<string, any> | undefined): ((row: RawRow) => boolean) | null {
+    const { deleted, expired } = this.hiding(meta, where);
+    const removed = meta.softDelete!;
+    const expiry = meta.ttl!;
+    const now = Date.now();
+    const notRemoved = (row: RawRow) => row[removed] === null || row[removed] === undefined;
+    // Expired: the date is now or earlier
+    const notExpired = (row: RawRow) => row[expiry] === null || row[expiry] === undefined || row[expiry] > now;
+    if (deleted && expired) return row => notRemoved(row) && notExpired(row);
+    if (deleted) return notRemoved;
+    if (expired) return notExpired;
+    return null;
+  }
+
+  /** How a read will find its rows (see readRows) */
+  private async plan(meta: ModelMeta, where: Record<string, any> | undefined, ctx: Ctx): Promise<ReadPlan> {
+    const hints: Hint[] = [];
+    const base = await this.compileFilter(meta, where, ctx, hints);
+    const hide = this.hiddenTest(meta, where);
+    const test = hide ? (row: RawRow) => hide(row) && base(row) : base;
+    const pd = this.pushdown(meta, where, await this.keysFor(meta));
+    const table = this.host.catalog.getTable(meta.table);
+    const indexed = (column: string) => column === meta.pk || !!table?.indexes.has(column);
+    // An equality on the key or an index finds few rows; the executor does that lookup itself
+    const lookup = pd.clauses.some(c => c.operator === '=' && indexed(c.column));
+    let best: Hint | null = null;
+    for (const h of pd.inLookup ? [...hints, pd.inLookup] : hints) {
+      if (indexed(h.column) && (!best || h.values.length < best.values.length)) best = h;
     }
-    return rows.filter(test);
+    return { test, hidden: hide !== null, pd, lookup, best };
+  }
+
+  /**
+   * The rows a plan matches. With `page` (rows in primary-key order, skip, take) the result may
+   * already be that page (`paged`); otherwise it holds every match, unsorted.
+   */
+  private async readRows(meta: ModelMeta, plan: ReadPlan, ctx: Ctx, page?: { take?: number; skip: number; direction: 'ASC' | 'DESC'; unordered?: boolean }): Promise<{ rows: RawRow[]; paged: boolean }> {
+    const { test, pd } = plan;
+    if (!plan.lookup && plan.best) {
+      // IN lists and relation filters: the listed keys, looked up in one pass
+      const rows = await this.host.executor.rowsByValues(meta.table, plan.best.column, plan.best.values, ctx);
+      if (rows) return { rows: rows.filter(test), paged: false };
+    }
+    if (page) {
+      if (pd.exact && !plan.hidden) {
+        // Fully handled by the executor: it can stop early
+        const rows = await this.select(meta, pd.clauses, pd.params, ctx, {
+          // Any order will do: the executor stops at the first rows it finds, even through an index
+          ...(page.unordered ? {} : { orderBy: { column: meta.pk, direction: page.direction } }),
+          ...(page.take !== undefined ? { limit: page.take } : {}),
+          ...(page.skip ? { offset: page.skip } : {}),
+        });
+        return { rows: rows.filter(test), paged: true };
+      }
+      if (!plan.lookup && !pd.clauses.some(c => c.column === meta.pk)) {
+        // Walk the table in key order, testing each row, and stop once the page is full
+        const limit = page.take === undefined ? undefined : page.skip + page.take;
+        const rows = await this.host.executor.scanRows(meta.table, test, { limit, direction: page.direction }, ctx);
+        return { rows: rows.slice(page.skip), paged: true };
+      }
+    }
+    return { rows: (await this.select(meta, pd.clauses, pd.params, ctx)).filter(test), paged: false };
+  }
+
+  /** Records matching a filter (row-level security applied with ctx), unsorted */
+  async queryRows(meta: ModelMeta, where: Record<string, any> | undefined, ctx: Ctx): Promise<RawRow[]> {
+    return (await this.readRows(meta, await this.plan(meta, where, ctx), ctx)).rows;
   }
 
   /** findMany semantics: filter, order, cursor, skip, take, distinct */
@@ -836,14 +1030,65 @@ export class OrmEngine {
     for (const field of Object.keys(isPlainObject(args.cursor) ? args.cursor : {})) this.refuseSecret(meta, field, 'used as a cursor');
     const take: number | undefined = args.take;
     const skip: number = args.skip ?? 0;
-    const simple = !args.cursor && !args.distinct && (take === undefined || take >= 0) &&
-      (orderBy.length === 0 || (orderBy.length === 1 && orderBy[0].field === meta.pk));
-    if (simple && this.pushdown(meta, args.where, await this.keysFor(meta)).exact) {
-      // The executor walks the primary key in order and stops after `take` records
-      const direction = orderBy[0]?.dir === 'desc' ? 'DESC' : 'ASC';
-      return this.queryRows(meta, args.where, ctx, { take, skip, direction });
+    const plan = await this.plan(meta, args.where, ctx);
+    const plain = !args.cursor && !args.distinct && (take === undefined || take >= 0);
+    if (plain && (orderBy.length === 0 || (orderBy.length === 1 && orderBy[0].field === meta.pk))) {
+      // Primary-key order: the executor (or a scan in key order) can stop after `take` records
+      const read = await this.readRows(meta, plan, ctx, { take, skip, direction: orderBy[0]?.dir === 'desc' ? 'DESC' : 'ASC' });
+      if (read.paged) return read.rows;
+      return paginate(meta, read.rows, { ...args, orderBy }, false);
     }
-    return paginate(meta, await this.queryRows(meta, args.where, ctx), { ...args, orderBy }, false);
+    if (plain && take !== undefined && orderBy.length === 1 && !plan.lookup && !plan.best) {
+      // One indexed field: walk its index in order and stop after skip + take records (plus any
+      // tying with the last, so ties are broken by primary key as usual)
+      const o = orderBy[0];
+      const rows = await this.host.executor.rowsInIndexOrder(meta.table, o.field, o.dir === 'desc' ? 'DESC' : 'ASC', skip + take, plan.test, ctx);
+      if (rows) return paginate(meta, rows, { orderBy, skip, take }, false);
+    }
+    return paginate(meta, (await this.readRows(meta, plan, ctx)).rows, { ...args, orderBy }, false);
+  }
+
+  /**
+   * The number of records matching a filter. Without one it is the stored row count; a filter
+   * that is one equality on an indexed field is counted from the index; otherwise the matches
+   * are read and counted.
+   */
+  async countRecords(meta: ModelMeta, where: Record<string, any> | undefined, ctx: Ctx): Promise<number> {
+    const filtered = !!where && Object.values(where).some(v => v !== undefined);
+    const hiding = this.hiding(meta, where);
+    if (!filtered && !hiding.deleted && !hiding.expired) return this.host.executor.countRows(meta.table, ctx);
+    const restricted = ctx !== SYSTEM_CONTEXT && this.host.hasSelectPolicy(meta.table);
+    if (!restricted && !hiding.expired) {
+      if (!filtered) {
+        // Soft-deleted records are exactly the entries of the index on deletedAt
+        const total = await this.host.executor.countMatching(meta.table, [], ctx);
+        const removed = await this.host.executor.countIndexEntries(meta.table, meta.softDelete!);
+        if (total !== null && removed !== null) return total - removed;
+      } else if (!hiding.deleted) {
+        const pd = this.pushdown(meta, where, await this.keysFor(meta));
+        if (pd.exact && pd.clauses.length && pd.clauses.every((c, i) => this.sameKind(meta, c.column, pd.params[i]))) {
+          const n = await this.host.executor.countMatching(meta.table, pd.clauses.map((c, i) => ({ ...c, value: pd.params[i] })), ctx);
+          if (n !== null) return n;
+        }
+      }
+    }
+    return (await this.queryRows(meta, where, ctx)).length;
+  }
+
+  /** Whether any record matches a filter (stops at the first one found) */
+  async existsRecord(meta: ModelMeta, where: Record<string, any> | undefined, ctx: Ctx): Promise<boolean> {
+    const plan = await this.plan(meta, where, ctx);
+    return (await this.readRows(meta, plan, ctx, { take: 1, skip: 0, direction: 'ASC', unordered: true })).rows.length > 0;
+  }
+
+  /** Whether a filter value has the type the column stores (an index then compares it exactly as the filter does) */
+  private sameKind(meta: ModelMeta, column: string, value: unknown): boolean {
+    const f = meta.fields.get(column);
+    const rel = meta.fks.get(column);
+    const kind = f ? f.kind : rel ? (this.model(rel.target).pkKind === 'id' ? 'int' : 'string') : 'string';
+    if (kind === 'string' || kind === 'text' || kind === 'enum' || kind === 'uuid') return typeof value === 'string';
+    if (kind === 'id' || kind === 'int' || kind === 'float' || kind === 'date') return typeof value === 'number' && Number.isFinite(value);
+    return false;
   }
 
   /** Encrypted fields and passwords cannot be sorted, grouped or aggregated: the database cannot read them */
@@ -867,13 +1112,11 @@ export class OrmEngine {
   async linksFor(rel: RelationMeta, side: 'self' | 'other', ids: unknown[]): Promise<RawRow[]> {
     const column = side === 'self' ? rel.join!.self : rel.join!.other;
     if (!ids.length) return [];
-    if (ids.length > MAX_IN_LOOKUPS) {
-      const set = new Set(ids.map(key));
-      return (await this.select(rel.join!.table, [], [], SYSTEM_CONTEXT)).filter(r => set.has(key(r[column])));
-    }
-    const out: RawRow[] = [];
-    for (const id of ids) out.push(...(await this.select(rel.join!.table, [{ column, operator: '=', value: '?' }], [id], SYSTEM_CONTEXT)));
-    return out;
+    // Both columns of a link table are indexed: every id in one pass
+    const rows = await this.host.executor.rowsByValues(rel.join!.table, column, ids, SYSTEM_CONTEXT);
+    if (rows) return rows;
+    const set = new Set(ids.map(key));
+    return (await this.select(rel.join!.table, [], [], SYSTEM_CONTEXT)).filter(r => set.has(key(r[column])));
   }
 
   async link(rel: RelationMeta, selfId: unknown, otherId: unknown): Promise<void> {
@@ -1021,6 +1264,7 @@ export class OrmEngine {
     for (const rel of meta.relations.values()) {
       if (rel.kind !== 'belongsTo' && data[rel.name] !== undefined) await this.writeToMany(meta, rel, pk, data[rel.name], ctx, true);
     }
+    await this.recordHistory(meta, 'add', pk, Object.keys(data));
     return pk;
   }
 
@@ -1046,7 +1290,11 @@ export class OrmEngine {
       throw new OrmError('VALIDATION', `${meta.name}.${rel.name} needs connect, create or connectOrCreate`);
     }
     if (direct !== undefined && direct !== null) {
-      if (!(await this.rawByPk(target, direct))) throw new OrmError('FOREIGN_KEY', `${meta.name}.${rel.fk}: ${target.name} ${JSON.stringify(direct)} does not exist`);
+      const found = await this.rawByPk(target, direct);
+      if (!found) throw new OrmError('FOREIGN_KEY', `${meta.name}.${rel.fk}: ${target.name} ${JSON.stringify(direct)} does not exist`);
+      if (target.softDelete && found[target.softDelete] !== null && found[target.softDelete] !== undefined) {
+        throw new OrmError('FOREIGN_KEY', `${meta.name}.${rel.fk}: ${target.name} ${JSON.stringify(direct)} was removed (restore it first)`);
+      }
       return direct;
     }
     if (direct === null || creating) {
@@ -1071,14 +1319,14 @@ export class OrmEngine {
 
     const attach = async (childPk: unknown) => {
       if (rel.join) await this.link(rel, pk, childPk);
-      else await this.updateRow(target, childPk, { [rel.fk!]: pk }, ctx);
+      else await this.updateTracked(target, childPk, { [rel.fk!]: pk }, ctx);
     };
     const detach = async (child: RawRow) => {
       if (rel.join) return this.unlink(rel, pk, child[target.pk]);
       if (key(child[rel.fk!]) !== key(pk)) return;
       const backRel = target.fks.get(rel.fk!)!;
       if (!backRel.optional) throw new OrmError('VALIDATION', `Cannot disconnect ${target.name} ${child[target.pk]}: ${target.name}.${backRel.name} is required`);
-      await this.updateRow(target, child[target.pk], { [rel.fk!]: null }, ctx);
+      await this.updateTracked(target, child[target.pk], { [rel.fk!]: null }, ctx);
     };
     const current = async () => {
       if (rel.join) {
@@ -1175,7 +1423,68 @@ export class OrmEngine {
     }
     for (const f of meta.fields.values()) if (f.updatedAt && data[f.name] === undefined) set[f.name] = Date.now();
     await this.updateRow(meta, pk, set, ctx);
+    await this.recordHistory(meta, 'set', pk, Object.keys(data).filter(k => data[k] !== undefined));
     for (const ref of removedFiles) await this.host.storage.bucket(ref.bucket).delete(ref.key);
+  }
+
+  /** updateRow, noted in the model's history (foreign keys changed by linking and unlinking) */
+  private async updateTracked(meta: ModelMeta, pk: unknown, set: Record<string, unknown>, ctx: Ctx): Promise<void> {
+    await this.updateRow(meta, pk, set, ctx);
+    await this.recordHistory(meta, 'set', pk, Object.keys(set));
+  }
+
+  /**
+   * Soft delete: mark the record removed (its deletedAt is set). Nothing else changes: records
+   * pointing at it keep pointing at it (reads hide it), and restore() brings it back as it was.
+   */
+  async softDeleteRecord(meta: ModelMeta, row: RawRow, ctx: Ctx): Promise<void> {
+    await this.updateRow(meta, row[meta.pk], { [meta.softDelete!]: Date.now() }, ctx);
+    await this.recordHistory(meta, 'remove', row[meta.pk], [meta.softDelete!]);
+  }
+
+  /** Undo a soft delete */
+  async restoreRecord(meta: ModelMeta, row: RawRow, ctx: Ctx): Promise<void> {
+    await this.updateRow(meta, row[meta.pk], { [meta.softDelete!]: null }, ctx);
+    await this.recordHistory(meta, 'restore', row[meta.pk], [meta.softDelete!]);
+  }
+
+  // ---------- History ----------
+
+  /**
+   * Append a change of a record to the history table, in the transaction making the change.
+   * The record is stored as it is in its table (encrypted fields stay encrypted) without its
+   * password hashes and lookup fingerprints.
+   */
+  private async recordHistory(meta: ModelMeta, action: HistoryAction, pk: unknown, changed: string[], before?: RawRow): Promise<void> {
+    if (!meta.history) return;
+    const row = before ?? (await this.rawByPk(meta, pk));
+    const data: RawRow = {};
+    if (row) {
+      for (const [k, v] of Object.entries(row)) {
+        const f = meta.fields.get(k);
+        if (f?.kind === 'password' || (!f && !meta.fks.has(k))) continue;
+        data[k] = v instanceof Uint8Array ? Buffer.from(v).toString('base64') : v;
+      }
+    }
+    await this.host.executor.execute(
+      { type: 'INSERT', tableName: HISTORY_TABLE, columns: ['model', 'ref', 'action', 'data', 'changed', 'at'], values: [['?', '?', '?', '?', '?', '?']] } as ASTStatement,
+      [meta.name, `${meta.name}:${key(pk)}`, action, data, changed, Date.now()],
+      SYSTEM_CONTEXT
+    );
+  }
+
+  /** The history of one record, oldest first, each entry with the record as it was stored then */
+  async historyOf(meta: ModelMeta, pk: unknown): Promise<{ id: number; action: HistoryAction; at: Date; changed: string[]; data: RawRow }[]> {
+    if (!meta.history) throw new OrmError('VALIDATION', `${meta.name} keeps no history: add $history: true to the model`);
+    const rows = await this.select(HISTORY_TABLE, [{ column: 'ref', operator: '=', value: '?' }], [`${meta.name}:${key(pk)}`], SYSTEM_CONTEXT);
+    rows.sort((a, b) => a.id - b.id);
+    return rows.map(r => {
+      const data: RawRow = { ...(r.data ?? {}) };
+      for (const f of meta.fields.values()) {
+        if (f.kind === 'bytes' && typeof data[f.name] === 'string') data[f.name] = new Uint8Array(Buffer.from(data[f.name], 'base64'));
+      }
+      return { id: r.id, action: r.action, at: new Date(r.at), changed: r.changed ?? [], data };
+    });
   }
 
   /** Delete a record, applying each relation's onDelete rule to the records pointing at it */
@@ -1187,14 +1496,14 @@ export class OrmEngine {
     // Integrity rules see every record, whatever row-level security says
     for (const { model, rel } of meta.incoming) {
       const child = this.model(model);
-      const children = (await this.queryRows(child, { [rel.fk!]: pk }, SYSTEM_CONTEXT)).filter(c => !seen.has(`${child.name}:${key(c[child.pk])}`));
+      const children = (await this.queryRows(child, { [rel.fk!]: pk, [SHOW_HIDDEN]: 'all' }, SYSTEM_CONTEXT)).filter(c => !seen.has(`${child.name}:${key(c[child.pk])}`));
       if (!children.length) continue;
       if (rel.onDelete === 'restrict') {
         throw new OrmError('RESTRICT', `Cannot delete ${meta.name} ${JSON.stringify(pk)}: ${children.length} ${child.name} record(s) still point to it through ${child.name}.${rel.name}. Delete them first, or use t.belongsTo('${meta.name}', { onDelete: 'cascade' }) or .optional()`);
       }
       for (const c of children) {
         if (rel.onDelete === 'cascade') await this.deleteRecord(child, c, SYSTEM_CONTEXT, seen);
-        else await this.updateRow(child, c[child.pk], { [rel.fk!]: null }, SYSTEM_CONTEXT);
+        else await this.updateTracked(child, c[child.pk], { [rel.fk!]: null }, SYSTEM_CONTEXT);
       }
     }
     for (const m of this.models.values()) {
@@ -1204,6 +1513,7 @@ export class OrmEngine {
         if (rel.target === meta.name) for (const l of await this.linksFor(rel, 'other', [pk])) await this.deleteRow(rel.join.table, 'id', l.id, SYSTEM_CONTEXT);
       }
     }
+    await this.recordHistory(meta, 'remove', pk, [], row);
     await this.deleteRow(meta.table, meta.pk, pk, ctx);
     for (const f of meta.fields.values()) {
       const ref = row[f.name] as FileRef | null;
@@ -1455,10 +1765,7 @@ export class ModelClient<S extends SchemaDef, N extends keyof S & string> {
   }
 
   count(args: { where?: Where<S, N> } = {}): Promise<number> {
-    return this.read(async () => {
-      if (!args.where) return this.host.executor.countRows(this.meta.table, this.ctx);
-      return (await this.engine.queryRows(this.meta, args.where as any, this.ctx)).length;
-    });
+    return this.read(async () => this.engine.countRecords(this.meta, args.where as any, this.ctx));
   }
 
   aggregate<A extends AggregateArgs<S, N>>(args: A): Promise<AggregateResult<S, N, A>> {

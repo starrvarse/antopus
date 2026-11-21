@@ -19,7 +19,8 @@
 
 <p>
   <a href="#quickstart">Quickstart</a> ·
-  <a href="#typed-orm">ORM</a> ·
+  <a href="#the-simple-api">Simple API</a> ·
+  <a href="#typed-orm-the-builder-api">Builder ORM</a> ·
   <a href="#sql">SQL</a> ·
   <a href="#transactions--durability">Transactions</a> ·
   <a href="#documents">Documents</a> ·
@@ -123,6 +124,40 @@ Requires Node.js **20.15+**. Ships ESM and CommonJS builds with type definitions
 ## Quickstart
 
 ```typescript
+import { antopus } from '@bigsur/antopus';
+
+const db = antopus('./shop.arifdb', {            // or ':memory:'; no await needed
+  User: { email: 'string unique email', name: 'string?', role: 'admin | member = member',
+          password: 'password min(8)', posts: 'Post[]' },
+  Post: { title: 'string search', body: 'text search', views: 'int = 0',
+          published: 'bool = false', author: 'User', tags: 'Tag[]' },
+  Tag:  { label: 'string unique', posts: 'Post[]' },
+});
+
+const ada = await db.user.add({
+  email: 'ada@x.io', password: 'correct horse',
+  posts: [{ title: 'Hello', body: 'First post', tags: ['intro', 'news'] }],   // tags made if missing
+});
+
+const posts = await db.post
+  .where({ published: false, author: { email: 'ada@x.io' }, tags: { label: 'intro' } })
+  .with('author', 'tags')
+  .sort('-createdAt')
+  .limit(20);
+posts[0].author.email;                          // string: rows are typed from the schema strings
+
+await db.post.set(posts[0].id, { published: true, views: { increment: 1 } });
+await db.user.verify('ada@x.io', 'correct horse');                     // true
+await db.post.search('"first post"');                                  // ranked, with _score
+```
+
+The database follows the schema: tables, columns, indexes, link tables and search indexes are made
+or added when it opens (nothing is ever dropped). Every model gets `id`, `createdAt` and `updatedAt`.
+Want to look inside? Run `npx antopus ./shop.arifdb` to open it in [Studio](#studio).
+
+### Plain SQL
+
+```typescript
 import { Antopus } from '@bigsur/antopus';
 
 const db = new Antopus('./app.arifdb'); // or ':memory:'
@@ -150,11 +185,180 @@ const { rows } = await db.query(
 await db.close();
 ```
 
-Want to look inside? Run `npx antopus ./app.arifdb` to open it in [Studio](#studio).
+The simple API has SQL too: `` db.sql`SELECT * FROM Post WHERE views > ${n}` `` (every `${value}`
+is bound as a parameter, never pasted into the SQL; an array becomes a list for `IN (...)`),
+`db.query(sql, params)` and `db.exec(sql)`.
 
 ---
 
-## Typed ORM
+## The simple API
+
+`antopus(path?, schema?, options?)` returns the database object at once. The first call waits until
+the file is open and matches the schema. A mistake in the schema (or a wrong key) is reported by
+that call and by `db.ready`, a promise that rejects with it; it never crashes the process when
+nobody is waiting. `options` are those of `new Antopus()` (encryption, `fieldKey`, `synchronous` ...).
+Without a schema the object still offers SQL, storage and search.
+
+### Schema strings
+
+`'<type>[?] [modifiers ...] [= default]'`: the type comes first; `?` right after it means the
+field may be empty; the default comes last and runs to the end of the string. Words are separated
+by spaces; `a | b | c` is one word whatever the spacing. Fields can also be `t.*` builder fields
+(`t.json<MyType>()` for a typed JSON field), mixed freely with strings.
+
+| Keyword | Meaning | Type |
+| :--- | :--- | :--- |
+| `string`, `text` | text (`text` is a hint for long text) | `string` |
+| `int` | whole number | `number` |
+| `float`, `number` | number | `number` |
+| `bool`, `boolean` | true or false | `boolean` |
+| `date` | a date (stored as milliseconds) | `Date` (input: `Date`, ISO text or ms) |
+| `json` | any JSON value | `Json` |
+| `bytes` | binary data | `Uint8Array` |
+| `uuid` | on `id`: UUID ids instead of 1, 2, 3; elsewhere: text, a random UUID unless given | `string` |
+| `file(bucket)` | content in blob storage, the field holds `{ bucket, key, size, contentType, etag }` | `FileRef` |
+| `password` | write-only: only a scrypt hash is stored, never returned; check with `verify()` | (not in rows) |
+| `a \| b \| c` | one of these values | `'a' \| 'b' \| 'c'` |
+| `Model` | belongs to a `Model` record; adds the column `<field>Id` | the target's id |
+| `Model?` | the same, may be empty | id or `null` |
+| `Model[]` | a list: has-many when `Model` belongs to this model, many-to-many when `Model` has a list back (or nothing back) | |
+| `Model[](by field)` | the list pairs with `Model.field` (needed when several relations point back) | |
+| `?` | may be empty (`null`); can be left out of `add()` | adds `\| null` |
+| `= value` | default: `now` for dates, JSON for json, text with or without quotes, `null` on `?` fields | can be left out of `add()` |
+| `unique` | no two records share the value (indexed); `get()` and links can use it | |
+| `index` | indexed: fast filters, sorting and counting | |
+| `search` | full-text searchable with `.search()` (string, text, enums) | |
+| `embed` | recorded for semantic search; implies `search`. Vectors are made once an embedder is configured (a later release adds the `ai` option); until then it searches as text | |
+| `encrypted` | stored encrypted (string, text, json); cannot be filtered, sorted or indexed | |
+| `encrypted lookup` | encrypted, plus a keyed fingerprint so exact-match filters and `unique` work | |
+| `min(n)`, `max(n)` | text: length; numbers: value; checked on every write | |
+| `email` | must look like an email address | |
+| `url` | must be an `http:` or `https:` URL | |
+| `regex(/.../flags)` | must match; flags `i m s u`. The pattern ends at the first `/flags)` followed by a space, `=` or the end. Write patterns that cannot backtrack badly: they run on whatever users send | |
+
+Model options: `$softDelete: true`, `$history: true`, `$ttl: 'expiresAt'` (below). Every model gets
+`id` (auto-increment; `id: 'uuid'` for UUIDs), `createdAt` (`date = now`) and `updatedAt` (set on
+every change; read-only in `set()`), unless it defines them. Model names may not start with `$` or
+become one of the database's own names (`db.graph kv sql exec query watch backup as about check
+close storage search ask ai ready`); field names may not be `or`, `and`, `not`. A string the types
+cannot read (an unknown type or model) is a type error, and every string is checked again when the
+database opens: the error names the model, the field and the part not understood
+(`User.email: "uniqe" is not understood ...`).
+
+### Methods
+
+`db.<model>` is the model name with its first letter lower-cased (`BlogPost` → `db.blogPost`).
+
+| Method | Returns |
+| :--- | :--- |
+| `add(data)` | the new record (id, defaults, `<relation>Id`s) |
+| `addMany(list)` | the new records, in order; all in one transaction (all or nothing) |
+| `get(idOrUnique, { with?, select?, withDeleted? })` | the record, or `null` |
+| `find(filter?, { with?, select?, sort?, limit?, skip?, withDeleted? })` | a query (await it for the rows) |
+| `first(filter?)` | the first record (by id), or `null` |
+| `count(filter?)`, `exists(filter?)` | `number`, `boolean` |
+| `set(idOrUnique, data)` | the changed record (`NOT_FOUND` if there is none) |
+| `set(filter, data)` | how many records changed |
+| `remove(idOrUnique, { hard? })` | the removed record |
+| `remove(filter, { hard? })` | how many were removed |
+| `restore(idOrUnique \| filter)` | `$softDelete` models: the record / how many |
+| `upsert(idOrUnique, data)` | the record, changed if it exists, else added (from the unique value plus `data`) |
+| `search(text, { where?, limit?, skip?, with?, mode? })` | records with `_score`, best first (`mode: 'text'`; semantic modes need an embedder, a later release) |
+| `verify(idOrUnique, password)` | `true` / `false` (same time for a wrong password and a missing record) |
+| `history(idOrUnique)` | `$history` models: `{ id, action, at, changed, data }[]`, oldest first |
+| `where(filter)` `with(...relations)` `sort(...fields)` `limit(n)` `skip(n)` `select(...fields)` `withDeleted()` | a query; each returns a new query |
+| query `.first()` `.count()` `.exists()` | as above, for the query |
+| query `.set(data)` `.remove({ hard? })` | how many; with `sort`/`skip`/`limit`, exactly the records the query returns |
+
+A query is a thenable: `await`, `Promise.all` and `.then/.catch/.finally` work, nothing runs until
+it is awaited, and it runs once (awaiting it again gives the same rows). `with('posts.tags')` loads
+nested relations (the types follow two levels deep). `sort('-views', 'title')`: `-` for descending.
+
+**Naming one record** (`idOrUnique`): a value of the id's type is the id (a number, or a string for
+`uuid` ids); a string on a model with number ids is its one unique text field (an error if it has
+none or several); an object names it by the id or a unique field: `{ email: 'ada@x.io' }`. An
+object as the first argument of `set` / `remove` / `restore` is a filter (every match), not one record.
+
+On the database object: `db.$tx(async tx => ...)` (all or nothing), `db.as(ctx)` (the same object
+seen through row-level security; policies are set with `db.$db.policy(...)`), `` db.sql`...` ``,
+`db.query`, `db.exec`, `db.ready`, `db.about()`, `db.close()`, `db.storage`, `db.search`, and
+`db.$db` (the `Antopus` instance underneath).
+
+### Filters
+
+```typescript
+db.post.find({
+  title: 'Hello',                         // equals
+  views: [1, 2, 3],                       // one of
+  body: null,                             // is empty
+  published: { not: false },
+  createdAt: { gte: '2026-01-01' },
+  author: { email: { endsWith: '@x.io' } },   // belongs-to: nested filter (or an id: author: 1)
+  tags: { label: 'intro' },               // list: some related record matches
+  or: [{ views: { gt: 100 } }, { published: true }],
+});
+db.user.find({ posts: { every: { published: true } } });   // some / every / none
+```
+
+Operators: `equals not in notIn gt gte lt lte startsWith endsWith contains has` (`has`: a json
+array holds the element; `not: [..]` = not one of). `or: [...]`, `and: [...]`, `not: {...}` combine
+filters. A json field compares whole values (a list there is the value, not "one of"). Encrypted
+fields allow exact matches only (with `lookup`); passwords cannot be filtered on. Wrong field names
+and wrong value types are type errors, and are refused at runtime too.
+
+### Linking records
+
+Relation fields in `add()` and `set()` take ids, unique values or objects. The rules, applied the
+same way everywhere, never guess:
+
+| Value | Means |
+| :--- | :--- |
+| `5` / `'7f3c...'` | the record with this id (number ids / uuid ids); it must exist: `Post.author: no User with id 5` |
+| `'ada@x.io'` (number ids) | the record whose one unique text field holds it (an error when the model has no or several unique text fields) |
+| `{ id: 5 }` | that record; the id must be alone (an id with other fields could mean "link" or "create": refused) |
+| `{ email: 'ada@x.io', name: 'Ada' }` | the record its unique fields name, linked as it is (the other fields are not written); when none matches, a new record made from the object. Several unique fields must all name the same record, or it is an error |
+| `{ title: 'New' }` (no unique field) | a new record |
+| in a list: `'intro'` | link the record with that unique text value, or **create** it (`tags: ['intro', 'news']`) |
+| `null` | `set()`/`add()` on an optional link: empty it (a required one: error) |
+
+In `set()`, a list replaces the linked records (`tags: ['a']` leaves only `a`); `{ add: [...],
+remove: [...] }` changes them (`remove` only names existing records). Dropping a has-many child
+whose link back is required is refused. Links can only name records the caller can see
+(row-level security, soft delete, expiry).
+
+### Soft delete, history, expiry
+
+- `$softDelete: true` adds `deletedAt` (`date?`, indexed). `remove()` sets it; `find`, `get`,
+  `count`, `exists`, relation loads (`with`) and relation filters skip removed records; a
+  belongs-to link to a removed record reads as `null` (the types say so). `.withDeleted()` /
+  `{ withDeleted: true }` include them, `restore()` brings them back, `remove(x, { hard: true })`
+  deletes for good (with the usual cascade rules, which also see removed records). A soft remove
+  runs no cascades: what points at the record keeps pointing at it.
+  **Unique values stay taken** by removed records (so `restore()` can never collide): adding a
+  record with the same value fails with `UNIQUE` ("a removed record may hold it"); remove the old
+  one with `{ hard: true }` first. Linking to a removed record is refused.
+- `$history: true` appends every change (add, set, remove, restore, and foreign keys changed by
+  linking from the other side) to the table `_antopus_history`, in the same transaction as the
+  change, so a rolled-back change leaves no history. Entries hold the record as stored (encrypted
+  fields stay encrypted on disk and are decrypted by `history()`; password hashes are left out).
+  Changes made with SQL directly are not recorded. Under `db.as(ctx)`, `history()` returns entries
+  only for records the context can see.
+- `$ttl: 'expiresAt'` names a date field (added as `date?` if the model lacks it, and indexed):
+  a record whose date is now or earlier is hidden from every read at once, also from relation
+  loads. Expired records stay in the table until they are cleaned up (a background sweep comes in
+  a later release).
+
+Errors are `OrmError`s with a `code` (`NOT_FOUND`, `UNIQUE`, `VALIDATION`, `FOREIGN_KEY`,
+`RESTRICT`, `SCHEMA`) and a message naming the model, the field and the value
+(secrets are never included).
+
+---
+
+## Typed ORM: the builder API
+
+The builder API is the same engine with a Prisma-style surface: the schema is written with `t.*`
+builders and queries take `where` / `include` / `orderBy` objects. Both APIs can be used on one
+database.
 
 The schema is plain TypeScript, so every query and result is fully typed. When the app starts, the database is brought in line with the schema: tables, new columns (existing rows get the defaults), indexes, many-to-many link tables, storage buckets for file fields and search indexes. **Nothing is ever dropped**, so removing a field keeps its data.
 

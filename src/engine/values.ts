@@ -196,8 +196,11 @@ export async function topRows(rows: AsyncIterable<Row> | Iterable<Row>, cmp: (a:
 export const INTEGER_TYPES = new Set(['INTEGER', 'INT', 'BIGINT']);
 
 /** Order-preserving text for a number, so comparing the strings sorts the numbers */
+// One scratch buffer for sortableNumber (it is synchronous, so calls never overlap)
+const SORTABLE_VIEW = new DataView(new ArrayBuffer(8));
+
 export function sortableNumber(n: number): string {
-  const view = new DataView(new ArrayBuffer(8));
+  const view = SORTABLE_VIEW;
   view.setFloat64(0, n === 0 ? 0 : n);
   let hi = view.getUint32(0);
   let lo = view.getUint32(4);
