@@ -32,6 +32,8 @@ import { LogCipher, databaseCipher } from './crypto/cipher.js';
 import { FieldKeys } from './crypto/fields.js';
 import { VERSION } from './version.js';
 import { SearchEngine } from './search/engine.js';
+import { Graph } from './graph/graph.js';
+import { GraphStore } from './graph/store.js';
 
 export interface AntopusOptions {
   /**
@@ -181,6 +183,8 @@ export class Antopus {
   public readonly storage: BlobStorage;
   /** Full-text search indexes (Elasticsearch-style queries, BM25 ranking, highlighting, aggregations) */
   public readonly search: SearchEngine;
+  /** The property graph: push JSON, find by property and relationship, traverse, paths (see Graph) */
+  public readonly graph: Graph;
 
   constructor(options?: string | AntopusOptions) {
     const opts: AntopusOptions = typeof options === 'string' ? { path: options } : options ?? {};
@@ -249,6 +253,20 @@ export class Antopus {
     txm.onBeforeCommit(() => catalog.persistAll());
     txm.onRollback(() => catalog.reload());
     txm.onRollback(() => search.reload());
+    const graphStore = new GraphStore({
+      catalog,
+      executor: this.executor,
+      rls: this.rls,
+      ready,
+      transaction: fn => this.transaction(fn),
+      read: async fn => {
+        await this.sync();
+        return this.consistentRead(fn);
+      },
+    });
+    this.graph = new Graph(graphStore);
+    // Property ids cached by the graph may belong to the rolled-back transaction
+    txm.onRollback(async () => graphStore.reset());
     // The record of the field key may have been part of what was rolled back: look again next time
     txm.onRollback(async () => {
       this.fieldKeysPromise = null;
@@ -1184,6 +1202,11 @@ export class ScopedDB {
   get storage(): BlobStorage {
     return this.db.storage.as(this.context);
   }
+
+  /** The property graph with graph policies checked against this context */
+  get graph(): Graph {
+    return this.db.graph.as(this.context);
+  }
 }
 
 export * from './storage/constants.js';
@@ -1222,5 +1245,13 @@ export type {
   SortKey, SelectKey, IdOrUnique, LinkInput, ListInput, LinkRef, UniqueRef, NumberOp, HistoryEntry, PkOf, CheckSchema, TypeWord,
 } from './orm/simple-types.js';
 export { RESERVED_MODEL_NAMES } from './orm/simple-schema.js';
+export { Graph } from './graph/graph.js';
+export type {
+  GraphRecord, GraphValue, GraphEdge, GraphFilter, GraphPath, GraphExport, GraphPolicy, FindQuery as GraphFindQuery, AggregateSpec,
+  NeighboursOptions, Neighbour, PathOptions, PushOptions, ImportOptions, OrderTerm, PropType, Direction,
+} from './graph/graph.js';
+export { GraphError } from './graph/values.js';
+export type { GraphErrorCode, GraphScalar } from './graph/values.js';
+export { GRAPH_TABLE_PREFIX } from './graph/store.js';
 export { parseGeoPoint, haversine, geohashEncode, geohashDecode } from './search/geo.js';
 export type { GeoPoint } from './search/geo.js';

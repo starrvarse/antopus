@@ -6,9 +6,10 @@ import { createStorageHandler, StorageHandler } from '../blob/http.js';
 import { createSearchHandler, SearchHandler } from '../search/http.js';
 import { STORAGE_TABLE_PREFIX } from '../blob/storage.js';
 import { SEARCH_TABLE_PREFIX } from '../search/engine.js';
+import { GRAPH_TABLE_PREFIX } from '../graph/store.js';
 
-/** Internal tables (storage files, search indexes) are shown in their own sections, not as tables */
-const isInternalTable = (name: string) => name.startsWith(STORAGE_TABLE_PREFIX) || name.startsWith(SEARCH_TABLE_PREFIX);
+/** Internal tables (storage files, search indexes, the graph) are not shown as tables */
+const isInternalTable = (name: string) => name.startsWith(STORAGE_TABLE_PREFIX) || name.startsWith(SEARCH_TABLE_PREFIX) || name.startsWith(GRAPH_TABLE_PREFIX);
 import { RecordCodec } from '../storage/record.js';
 import type { TableSchema } from '../engine/catalog.js';
 import type { BTreeKey } from '../btree/btree.js';

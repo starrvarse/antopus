@@ -619,6 +619,112 @@ const big = await orders.find({ 'shipping.status': 'shipped', total: { $gt: 100 
 
 ---
 
+## Graph
+
+Push any JSON and get a property graph: every object becomes a record with a label, nested objects become related records, and every property is indexed by label, name and value, so finding records by property, by type, and by what they are related to is an index lookup.
+
+```typescript
+const ada = await db.graph.push('Person', {
+  name: 'Ada', role: 'CTO', born: '1815-12-10', skills: ['math', 'poetry'],
+  company: { name: 'Acme', city: 'London' },               // a related record labelled "company"
+  projects: [{ title: 'Engine' }, { title: 'Notes' }],      // two records labelled "projects"
+});
+ada.$id;                // 1
+ada.company.$id;        // 2  (Person -[COMPANY]-> company)
+```
+
+`db.graph` is there on `new Antopus(...)` and on the simple client (`antopus(...)`); `db.as(ctx).graph` is the same graph seen with a security context.
+
+**How JSON becomes a graph** (`push(label, json, opts?)`, one transaction: on any error nothing is stored)
+
+| In the JSON | Becomes |
+| :--- | :--- |
+| the object (or each object of a top-level list) | a record with the label you give |
+| a nested object under key `k` | a related record labelled `k`, linked parent → child with type `K` in upper snake case (`workHistory` → `WORK_HISTORY`) |
+| a list of objects | one related record per object (a list may not mix objects and values) |
+| text, numbers, booleans, `null` | properties of type `string`, `number`, `boolean`, `null` |
+| ISO 8601 dates (`'2026-11-21'`, `'2026-11-21T10:00:00+05:30'`) and `Date` objects | type `datetime` (stored as ISO text, compared as instants; no zone means UTC) |
+| a list of values | stays a list; each element is indexed under its own type (an empty list is indexed as `null`) |
+| a list of 8 or more numbers with `{ vectors: true }` | type `vector` (one value, for embeddings) |
+| `undefined` | left out |
+
+Keys starting with `$`, and `__proto__`, `constructor`, `prototype` are refused, as are cycles, functions, symbols, bigints, `NaN`/`Infinity`, class instances and lists inside lists. Bounds (options of `push`): `maxDepth` 64 (at most 1 000), `maxRecords` 100 000, `maxValues` 2 000 000 index entries, `maxStringLength` 1 000 000, `maxArrayLength` 100 000, `maxKeys` 10 000. Every error is a `GraphError` with a `code` (`VALIDATION`, `LIMIT`, `NOT_FOUND`, `RLS`) and a message naming the path (`push: Person.company.tags[3]: ...`).
+
+Records come back as `{ $id, $label, ...properties, $createdAt, $updatedAt }` (times in ms since 1970).
+
+**Reading and changing records**
+
+```typescript
+await db.graph.get(ada.$id);                                   // the record, or null
+await db.graph.set(ada.$id, { role: 'Chief Engineer', born: undefined });   // undefined removes a property
+await db.graph.set(ada.$id, { name: 'Ada' }, { replace: true });            // keep only these properties
+await db.graph.remove(ada.company.$id);                        // the record and all its relationships
+await db.graph.remove(ada.$id, { cascade: true });             // ...and everything below it that nothing else points at
+// → { records, edges }: how many of each were removed
+```
+
+**Relationships**
+
+```typescript
+const [ann, bob] = await db.graph.push('Person', [{ name: 'Ann' }, { name: 'Bob' }]);
+await db.graph.link(ann.$id, bob.$id, 'KNOWS', { since: 2020 });   // → { id, type, from, to, data }; linking again updates it
+await db.graph.unlink(ann.$id, bob.$id, 'KNOWS');                   // → how many were removed (both directions unless { direction })
+```
+
+**Finding records** — the operators of the simple ORM (`equals not in notIn gt gte lt lte startsWith endsWith contains has`), `$and / $or / $not`, and conditions on related records: a key that is a label, with an object that holds no operator, matches records related to a record of that label that matches it, at any depth.
+
+```typescript
+await db.graph.find({ labels: 'Person', where: { role: 'CTO', company: { name: 'Acme' } } });
+await db.graph.find({ where: { born: { lt: '1900-01-01' }, skills: 'math' } });            // a list matches when one element does
+await db.graph.find({ labels: 'Person', where: { $or: [{ role: 'CTO' }, { age: { gte: 60 } }], $not: { name: { startsWith: 'X' } } } });
+await db.graph.find({ labels: 'Person', where: { company: { $relation: { type: 'COMPANY', direction: 'out' }, city: 'London' } } });
+await db.graph.find({ labels: 'Company', where: { Person: { Project: { status: 'late' } } } });   // two steps away
+await db.graph.find({ labels: 'Person', orderBy: ['-age', 'name'], skip: 20, limit: 10 });
+await db.graph.find({ where: { $id: { in: [1, 2, 3] }, $createdAt: { gte: new Date('2026-01-01') } } });
+```
+
+**Aggregates**: `count`, `sum`, `avg`, `min`, `max`, `collect` (with `unique`, `limit`), optionally `groupBy`, and over related records with `label`:
+
+```typescript
+await db.graph.find({ labels: 'Person', aggregate: { n: 'count', avgAge: { avg: 'age' }, names: { collect: 'name' } }, groupBy: 'city', orderBy: '-n' });
+// → [{ city: 'London', n: 12, avgAge: 41.5, names: [...] }, ...]
+await db.graph.find({ labels: 'Company', where: { Person: { role: 'Dev' } }, aggregate: { devs: { count: true, label: 'Person' } }, groupBy: 'name' });
+```
+
+**Walking the graph**
+
+```typescript
+await db.graph.neighbours(ada.$id);                                        // one step, any type, both directions
+await db.graph.neighbours(ada.$id, { depth: 3, type: ['KNOWS', 'COMPANY'], direction: 'out', labels: 'Person', limit: 50 });
+// → [{ record, depth, edge }, ...]   nearest first, each record once
+await db.graph.path(ann.$id, bob.$id, { maxDepth: 6, type: 'KNOWS' });    // shortest path → { records, edges, length } | null
+```
+
+Walks are breadth first and bounded: `depth` at most 32, `path` searches from both ends with `maxDepth` (default 8, at most 64), and both stop with a `LIMIT` error after `maxVisited` records (default 100 000; `find` has its own `maxVisited` for related-record conditions, default 1 000 000). Cycles are fine.
+
+**Schema discovery, export and import**
+
+```typescript
+await db.graph.labels();          // [{ label: 'Person', count: 120 }, ...]
+await db.graph.properties('Person');   // [{ label: 'Person', name: 'age', type: 'number', count: 118 }, ...]
+await db.graph.relations();       // [{ type: 'COMPANY', from: 'Person', to: 'company', count: 120 }, ...]
+const dump = await db.graph.export();               // plain JSON: { format: 'antopus-graph', version: 1, records, edges }
+const { ids } = await other.graph.import(dump);     // one transaction; ids maps old ids to new ones
+```
+
+**Row-level security per label**, enforced on every path: a hidden record is not returned, not reachable through related-record filters, `neighbours` or `path`, and not counted by `labels`, `properties`, `relations` or aggregates; writes need `INSERT` (push, import), `UPDATE` (set — checked before and after the change; link and unlink, on the record they start from) and `DELETE` (remove, also each record a cascade takes; records the context cannot see are left alone).
+
+```typescript
+db.graph.policy('Invoice', { for: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], using: (ctx, rec) => rec.tenant === ctx?.tenant });
+await db.as({ tenant: 't1' }).graph.find({ labels: 'Invoice' });   // t1's invoices only
+```
+
+Policies also apply to plain `db.graph` (with `ctx` undefined), as SQL policies do. Once any label has a policy, the graph's tables are closed to SQL (the record table shows only rows the label policies allow).
+
+The graph lives in five internal tables (`_antopus_graph_records`, `_edges`, `_props`, `_values`, `_stats`), so it is part of transactions (`db.transaction(...)` can mix SQL, documents and graph writes), the log, encryption, several processes sharing one file, and `Antopus.compact`.
+
+---
+
 ## Search
 
 Search indexes live in the same file. An index can follow a SQL table or a collection (inserts, updates and deletes are picked up in the same transaction), or you can add documents yourself.
@@ -898,6 +1004,7 @@ src/
 ├── parser/        zero-dependency SQL lexer and parser
 ├── engine/        catalog (schemas, indexes, counters) and query executor (planner, aggregates)
 ├── collection/    document store
+├── graph/         property graph: push JSON, value and edge indexes, traversal, paths
 ├── orm/           schema builders (t.*), typed client, automatic schema sync
 ├── search/        analyzers, inverted index + BM25, query DSL, vectors, geo, REST handler
 ├── blob/          object storage and its HTTP handler

@@ -11,6 +11,7 @@ import type { Antopus, AboutInfo } from '../index.js';
 import type { QueryResult } from '../engine/executor.js';
 import type { BlobStorage } from '../blob/storage.js';
 import type { SearchEngine } from '../search/engine.js';
+import type { Graph } from '../graph/graph.js';
 import { SYSTEM_CONTEXT } from '../rls/rls.js';
 import { ModelClient, OrmEngine, OrmError, SHOW_HIDDEN, type ModelMeta, type OrmHost, type RelationMeta } from './client.js';
 import { clientNames, parseSimpleSchema, type SimpleModelInfo } from './simple-schema.js';
@@ -847,6 +848,7 @@ function attachNamespaces(client: Record<string, unknown>, core: Core, ctx: Ctx)
     },
     storage: { get: () => (ctx === undefined ? db.storage : db.storage.as(ctx)), enumerable: false },
     search: { get: () => db.search, enumerable: false },
+    graph: { get: () => (ctx === undefined ? db.graph : db.graph.as(ctx)), enumerable: false },
   });
 }
 
@@ -998,6 +1000,8 @@ export interface SimpleDbBase<S> {
   readonly storage: BlobStorage;
   /** The search engine (indexes beyond the models' own) */
   readonly search: SearchEngine;
+  /** The property graph (scoped by the context of db.as) */
+  readonly graph: Graph;
   /** The Antopus instance underneath (SQL, collections, policies ...) */
   readonly $db: Antopus;
 }

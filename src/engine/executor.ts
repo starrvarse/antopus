@@ -1320,6 +1320,41 @@ export class QueryExecutor {
     });
   }
 
+  // ---------- Writes for built-in features (the property graph) ----------
+  // Same rules as INSERT / UPDATE / DELETE (constraints, every index, row listeners), without
+  // building SQL. They must run inside a transaction: the caller groups many of them into one.
+
+  private requireWriteTx(what: string): void {
+    if (this.txm && !this.txm.current()) throw new Error(`${what} must run inside a transaction`);
+  }
+
+  /** @internal Write one new row as INSERT would; returns it as stored (with its generated key) */
+  async insertRow(tableName: string, row: Row, securityContext?: any): Promise<Row> {
+    this.requireWriteTx('insertRow');
+    return this.writeNewRow(this.requireTable(tableName), { ...row }, securityContext);
+  }
+
+  /** @internal Replace a row (as read) by a changed copy with the same primary key; index entries move with it */
+  async updateRow(tableName: string, row: Row, updated: Row): Promise<void> {
+    this.requireWriteTx('updateRow');
+    const table = this.requireTable(tableName);
+    if (updated[table.primaryKeyCol] !== row[table.primaryKeyCol]) throw new Error('updateRow cannot change the primary key');
+    const changed = table.columns.map(c => c.name).filter(c => JSON.stringify(row[c] ?? null) !== JSON.stringify(updated[c] ?? null));
+    if (changed.length === 0) return;
+    await this.applyUpdates(table, [{ row, updated: { ...updated } }], changed);
+  }
+
+  /** @internal Delete a row (as read) with its index entries; false if it was not there */
+  async deleteRow(tableName: string, row: Row): Promise<boolean> {
+    this.requireWriteTx('deleteRow');
+    const table = this.requireTable(tableName);
+    const pk = row[table.primaryKeyCol];
+    if (!(await table.btree.delete(pk))) return false;
+    for (const index of table.indexes.values()) await this.indexRemove(table, index, row, pk);
+    await this.notify(table, row, null);
+    return true;
+  }
+
   /** @internal Entries in the index on a column (rows whose value is not NULL), or null without an index */
   countIndexEntries(tableName: string, column: string): Promise<number | null> {
     return this.ormRead(async () => {
