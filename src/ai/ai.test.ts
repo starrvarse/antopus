@@ -388,6 +388,85 @@ describe('AI: HNSW in the database', () => {
   });
 });
 
+describe('AI: HNSW writes batched per transaction', () => {
+  test('each changed node is written once per transaction; rollback, deletes and reopen keep the graph whole', async () => {
+    const f = file();
+    const dims = 16;
+    let seed = 7;
+    const rand = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const vectors = new Map<string, number[]>();
+    const vec = (t: string) => {
+      if (!vectors.has(t)) vectors.set(t, new Array(dims).fill(0).map(() => rand() - 0.5));
+      return vectors.get(t)!;
+    };
+    const embed = Object.assign(async (texts: string[]) => texts.map(vec), { model: 'rand', dims });
+    const open = () => antopus(f, { Item: { text: 'text embed' } }, { ai: { embed, hnsw: { threshold: 50 } } });
+    const db = open();
+    await db.item.addMany(Array.from({ length: 60 }, (_, i) => ({ text: `item ${i}` })));
+    const raw = db.$db as any;
+    const nodesTable = () => raw.catalog.allTables().find((t: any) => t.name.startsWith('_antopus_hnsw_'));
+    const registry = () => raw.catalog.getTable('_antopus_vectors');
+    // Count B-tree writes of the graph and the registry during one transaction of 100 inserts
+    const writes = new Map<string, number>();
+    let registryWrites = 0;
+    const tree = nodesTable().btree;
+    const insert = tree.insert.bind(tree);
+    tree.insert = (key: any, value: any, overwrite?: boolean) => {
+      writes.set(String(key), (writes.get(String(key)) ?? 0) + 1);
+      return insert(key, value, overwrite);
+    };
+    const regTree = registry().btree;
+    const regInsert = regTree.insert.bind(regTree);
+    regTree.insert = (key: any, value: any, overwrite?: boolean) => {
+      registryWrites++;
+      return regInsert(key, value, overwrite);
+    };
+    await db.item.addMany(Array.from({ length: 100 }, (_, i) => ({ text: `batch ${i}` })));
+    tree.insert = insert;
+    regTree.insert = regInsert;
+    assert.ok(writes.size >= 100, 'every new node was written');
+    assert.deepStrictEqual([...writes.values()].filter(n => n > 1), [], 'no node written twice in one transaction');
+    assert.strictEqual(registryWrites, 1, 'the registry row once per transaction');
+
+    const search = async (d: typeof db) => {
+      const out: string[][] = [];
+      for (let q = 0; q < 10; q++) out.push((await d.item.search(`batch ${q * 7}`, { mode: 'semantic', limit: 5 })).map(r => r.text));
+      return out;
+    };
+    const before = await search(db);
+    assert.deepStrictEqual(before.map(r => r[0]), Array.from({ length: 10 }, (_, q) => `batch ${q * 7}`));
+    // A big transaction rolled back half way: the stored graph and the search results are as before
+    const rowsBefore = await nodesTable().btree.count();
+    await assert.rejects(db.$tx(async tx => {
+      for (let i = 0; i < 40; i++) await tx.item.add({ text: `undone ${i}` });
+      throw new Error('undo');
+    }));
+    assert.strictEqual(await nodesTable().btree.count(), rowsBefore);
+    assert.deepStrictEqual(await search(db), before);
+    // Deletes in one transaction, including (very likely) the entry node
+    const entry = (await db.ai.status()).indexes[0];
+    assert.strictEqual(entry.vectors, 160);
+    await db.item.remove({ text: { startsWith: 'item' } });
+    assert.strictEqual((await db.ai.status()).indexes[0].vectors, 100);
+    const afterDelete = await search(db);
+    await db.close();
+    // Reopened (nothing cached): the stored graph gives the same answers, and every link points at a stored node
+    const again = open();
+    assert.deepStrictEqual(await search(again), afterDelete);
+    const stored = new Map<string, string[][]>();
+    for await (const e of (again.$db as any).catalog.allTables().find((t: any) => t.name.startsWith('_antopus_hnsw_')).btree.scan()) {
+      const [id, , links] = (await import('../storage/record.js')).RecordCodec.decode(e.value) as [string, number, string[][]];
+      stored.set(id, links);
+    }
+    assert.strictEqual(stored.size, 100);
+    // (A link to a deleted node may stay behind in nodes that were not its neighbours' neighbours;
+    // searches skip such links. Every node still links to live nodes.)
+    for (const [id, links] of stored) assert.ok(links[0].some(l => stored.has(l)), `node ${id} links to live nodes`);
+    assert.deepStrictEqual((await again.check()).problems, []);
+    await again.close();
+  });
+});
+
 describe('AI: encrypted databases', () => {
   test('vectors live in the encrypted file and work after reopening with the key', async () => {
     const f = file();

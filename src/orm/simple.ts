@@ -12,7 +12,10 @@ import type { QueryResult } from '../engine/executor.js';
 import type { BlobStorage } from '../blob/storage.js';
 import type { SearchEngine } from '../search/engine.js';
 import type { Graph } from '../graph/graph.js';
-import type { AiApi } from '../index.js';
+import type { AiApi, BackupResult } from '../index.js';
+import type { KeyValue } from '../kv/kv.js';
+import type { CheckResult } from '../maintenance/check.js';
+import { viewEvent, type ChangeEvent, type WatchOptions } from '../watch/feed.js';
 import type { AskOptions, AskResult } from '../ai/ask.js';
 import type { ModelInfo, SimpleBridge } from '../ai/tools.js';
 import { SYSTEM_CONTEXT } from '../rls/rls.js';
@@ -80,6 +83,15 @@ class Core {
       const fields = [...meta.fields.values()].filter(f => f.embed).map(f => f.name);
       if (fields.length) this.embedFields.set(meta.name, fields);
     }
+    // $ttl models: expired records are hidden by every read already; the background sweep
+    // deletes them (once the schema is in place)
+    const engine = this.engine;
+    const expiring = [...(engine?.models.values() ?? [])].filter(m => m.ttl !== null);
+    if (engine && expiring.length) {
+      ready.then(() => {
+        for (const meta of expiring) db.addSweepTarget(ttlSweep(engine, meta));
+      }, () => {});
+    }
   }
 
   /** Fields marked embed, by model */
@@ -122,6 +134,22 @@ class Core {
     }));
     return { models, client: ctx => createSimpleClient(this, ctx) };
   }
+}
+
+/** The background sweep of a $ttl model: delete records whose expiry has passed, a batch at a time */
+function ttlSweep(engine: OrmEngine, meta: ModelMeta) {
+  const expired = (now: number): Where => ({ [meta.ttl!]: { lte: now }, [SHOW_HIDDEN]: 'all' });
+  return {
+    name: `model ${meta.name}`,
+    due: (now: number) => engine.existsRecord(meta, expired(now), SYSTEM_CONTEXT),
+    sweep: async (batch: number, now: number) => {
+      const rows = await engine.findRows(meta, { where: expired(now), take: batch }, SYSTEM_CONTEXT);
+      const seen = new Set<string>();
+      // As remove({ hard: true }) does: relations, links, history and search follow
+      for (const row of rows) await engine.deleteRecord(meta, row, SYSTEM_CONTEXT, seen);
+      return rows.length;
+    },
+  };
 }
 
 // ---------- Translating values ----------
@@ -831,6 +859,46 @@ class SimpleModelImpl {
     return shaped.map((s, i) => Object.assign(s, { _score: Math.round(ordered[i].score * 1e6) / 1e6 }));
   }
 
+  /**
+   * Committed changes of records matching a filter (see SimpleModel.watch). The filter takes
+   * the same forms as find(); relation filters are looked up again for each change.
+   */
+  watch(filter: unknown, callback?: unknown, opts?: WatchOptions): () => void {
+    if (typeof filter === 'function') {
+      opts = callback as WatchOptions | undefined;
+      callback = filter;
+      filter = undefined;
+    }
+    if (typeof callback !== 'function') throw new OrmError('VALIDATION', `${this.name}.watch(filter, callback): the callback must be a function`);
+    const cb = callback as (event: ChangeEvent) => void | Promise<void>;
+    const engine = this.core.engine;
+    if (!engine) {
+      // The schema did not parse: the reason comes through ready
+      this.core.ready.catch(err => (opts?.onError ? opts.onError(err) : process.emitWarning(`Antopus watch: ${err instanceof Error ? err.message : String(err)}`, { type: 'AntopusWarning', code: 'ANTOPUS_WATCH' })));
+      return () => {};
+    }
+    const meta = this.meta;
+    // A bad filter is reported here, not by every change
+    const where = this.whereOf({ filters: filter === undefined ? [] : [filter] });
+    const ctx = this.ctx;
+    const rls = this.core.db.getRLSEngine();
+    const hidden = (row: RawRow) =>
+      (meta.softDelete !== null && row[meta.softDelete] !== null && row[meta.softDelete] !== undefined) ||
+      (meta.ttl !== null && typeof row[meta.ttl] === 'number' && row[meta.ttl] <= Date.now());
+    return this.core.db.subscribe(
+      meta.table,
+      async change => {
+        await this.core.ready;
+        const test = await engine.compileWhere(meta, where, ctx);
+        const event = viewEvent(change, row => !hidden(row) && rls.authorize(meta.table, 'SELECT', ctx, row) && test(row));
+        if (!event) return;
+        const shaped = await engine.shape(meta, event.old ? [event.row, event.old] : [event.row], {}, ctx);
+        await cb({ type: event.type, row: shaped[0], ...(event.old ? { old: shaped[1] } : {}), table: meta.table });
+      },
+      opts
+    );
+  }
+
   verify(idOrUnique: unknown, password: string): Promise<boolean> {
     return this.read(async () => this.builder().verifyPassword(this.tr.uniqueWhere(this.meta, idOrUnique) as any, password));
   }
@@ -942,6 +1010,18 @@ function attachNamespaces(client: Record<string, unknown>, core: Core, ctx: Ctx)
       enumerable: false,
     },
     ask: { value: (question: string, opts: AskOptions = {}) => after(() => db.askWith(question, opts, ctx, core.bridge())), enumerable: false },
+    // Row-level security does not apply to the key-value store: every context sees the same one
+    kv: { get: (): KeyValue => db.kv, enumerable: false },
+    watch: {
+      value: (table: string, callback: (event: ChangeEvent) => void | Promise<void>, opts: WatchOptions = {}) => {
+        // A model name (or its client name) stands for its table
+        const model = core.models.find(m => m.name === table || m.client === table);
+        return db.watch(model && core.engine?.models.has(model.name) ? core.engine.model(model.name).table : table, callback, { ...opts, context: ctx });
+      },
+      enumerable: false,
+    },
+    backup: { value: (file: string) => after(() => db.backup(file)), enumerable: false },
+    check: { value: () => after(() => db.check()), enumerable: false },
   });
 }
 
@@ -1073,6 +1153,16 @@ export interface SimpleModel<S, N extends keyof S> {
   verify(idOrUnique: IdOrUnique<S, N>, password: string): Promise<boolean>;
   /** Every change of a record, oldest first ($history models) */
   history(idOrUnique: IdOrUnique<S, N>): Promise<HistoryEntry<SimpleRow<S, N>>[]>;
+  /**
+   * Live query: `callback` gets `{ type, row, old? }` for every committed change of a record
+   * that matches the filter (and that this client's context may read): 'add' when a record comes
+   * into view (added, or changed to match), 'set' when a matching record changes, 'remove' when
+   * one goes (removed, soft-deleted, expired, or changed to no longer match). Never for work
+   * that is rolled back; outside the write lock; changes of other processes too (polled every
+   * pollMs, default 250). Returns the function that stops watching.
+   */
+  watch(filter: Filter<S, N> | undefined, callback: (event: ChangeEvent<SimpleRow<S, N>>) => void | Promise<void>, opts?: WatchOptions): () => void;
+  watch(callback: (event: ChangeEvent<SimpleRow<S, N>>) => void | Promise<void>, opts?: WatchOptions): () => void;
   where(filter: Filter<S, N>): Query<S, N>;
   with<P extends WithPath<S, N>>(...paths: P[]): Query<S, N, never, P>;
   sort(...keys: SortKey<S, N>[]): Query<S, N>;
@@ -1108,6 +1198,14 @@ export interface SimpleDbBase<S> {
   readonly ai: AiApi;
   /** Ask a question about the data; the chat model uses tools that run with this client's context */
   ask(question: string, opts?: AskOptions): Promise<AskResult>;
+  /** The key-value store (the same for every context: row-level security does not apply to it) */
+  readonly kv: KeyValue;
+  /** Watch a table (or a model's table, by model name) as raw rows; scoped by this client's context (see Antopus.watch) */
+  watch<R extends Record<string, any> = Record<string, any>>(table: string, callback: (event: ChangeEvent<R>) => void | Promise<void>, opts?: WatchOptions): () => void;
+  /** Copy the database into a backup file while it stays in use (see Antopus.backup) */
+  backup(file: string): Promise<BackupResult>;
+  /** Read the whole database and report problems (see Antopus.check) */
+  check(): Promise<CheckResult>;
 }
 
 /** What antopus() returns: a client per model (db.user, db.post ...) and the database methods */

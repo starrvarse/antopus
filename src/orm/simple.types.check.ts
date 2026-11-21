@@ -223,3 +223,37 @@ async function bareDb() {
   await bare.ready;
 }
 void bareDb;
+
+// Step 7: live queries, key-value, backup, check
+async function everyday() {
+  const off: () => void = db.post.watch({ published: true }, e => {
+    type _row = Expect<Equal<typeof e.row.title, string>>;
+    const kind: 'add' | 'set' | 'remove' = e.type;
+    const views: number | undefined = e.old?.views;
+    void kind;
+    void views;
+  });
+  off();
+  db.user.watch(e => void e.row.email, { pollMs: 100, onError: err => void err });
+  // @ts-expect-error "nope" is not a field of Post
+  db.post.watch({ nope: 1 }, () => {});
+  // @ts-expect-error the callback is required
+  db.post.watch({ published: true });
+  const offTable = db.watch('Post', e => void e.row.anything);
+  offTable();
+  db.as({ user: 1 }).post.watch(e => void e.row.views);
+  await db.kv.set('k', { a: [1, 'two', null] }, { ttl: 1000 });
+  await db.kv.set('bytes', new Uint8Array(1));
+  // @ts-expect-error functions are not values the store can keep
+  await db.kv.set('f', () => 1);
+  const n: number = await db.kv.incr('n', 2);
+  const v = await db.kv.ns('sessions').get<{ user: number }>('s1');
+  const user: number | undefined = v?.user;
+  const keys: string[] = await db.as({}).kv.keys('pre');
+  const b = await db.backup('/tmp/x.arifdb');
+  const file: string = b.file;
+  const c = await db.check();
+  const ok: boolean = c.ok;
+  void n, user, keys, file, ok;
+}
+void everyday;

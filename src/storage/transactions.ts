@@ -9,6 +9,12 @@ export interface Transaction {
   failed: unknown;
   /** Work to finish just before the commit (e.g. batched search index updates) */
   beforeCommit: Map<unknown, () => Promise<void>>;
+  /**
+   * Run once the transaction is committed and safely on disk, after the write lock was given up
+   * (never for a transaction that rolls back). Errors thrown here are reported, never rethrown:
+   * the commit has happened, whatever these do.
+   */
+  afterCommit: (() => void)[];
   explicit: boolean;
 }
 
@@ -80,6 +86,16 @@ export class TransactionManager {
     this.rollbackHooks.push(hook);
   }
 
+  /**
+   * Run fn as if outside the caller's transaction: a transaction it starts is a new one (taking
+   * its turn after the caller's), not part of the caller's. For bookkeeping that must not be
+   * rolled back with the caller's work. (A transaction opened with SQL BEGIN is joined by every
+   * caller; that one cannot be left.)
+   */
+  detached<T>(fn: () => T): T {
+    return this.als.exit(fn);
+  }
+
   /** The transaction the caller is in, if any */
   current(): Transaction | null {
     if (this.explicitTx && !this.explicitTx.done) return this.explicitTx;
@@ -117,6 +133,7 @@ export class TransactionManager {
     }
     // The next writer may start now; this one returns only once its commit is safely on disk
     if (committed.durable) await committed.durable;
+    runAfterCommit(tx);
     return result;
   }
 
@@ -171,6 +188,7 @@ export class TransactionManager {
       this.endExplicit(tx);
     }
     if (committed.durable) await committed.durable;
+    runAfterCommit(tx);
   }
 
   /** SQL ROLLBACK */
@@ -238,11 +256,28 @@ export class TransactionManager {
   }
 
   private async maybeCheckpoint(): Promise<void> {
-    if (this.bpm.needsCheckpoint) await this.bpm.checkpoint();
+    if (this.checkpointHolds === 0 && this.bpm.needsCheckpoint) await this.bpm.checkpoint();
+  }
+
+  private checkpointHolds = 0;
+
+  /**
+   * Keep commits from starting automatic checkpoints until the returned function is called
+   * (a backup copies the database file meanwhile; the log just grows). Explicit checkpoints
+   * still run.
+   */
+  holdCheckpoints(): () => void {
+    this.checkpointHolds++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.checkpointHolds--;
+    };
   }
 
   private newTx(explicit: boolean): Transaction {
-    return { id: this.nextId++, done: false, failed: undefined, beforeCommit: new Map(), explicit };
+    return { id: this.nextId++, done: false, failed: undefined, beforeCommit: new Map(), afterCommit: [], explicit };
   }
 
   /** Single-writer lock (FIFO) */
@@ -252,6 +287,19 @@ export class TransactionManager {
     const prev = this.lockTail;
     this.lockTail = prev.then(() => held);
     return prev.then(() => release);
+  }
+}
+
+/** The after-commit work of a transaction (see Transaction.afterCommit) */
+function runAfterCommit(tx: Transaction): void {
+  const hooks = tx.afterCommit;
+  tx.afterCommit = [];
+  for (const hook of hooks) {
+    try {
+      hook();
+    } catch (err) {
+      process.emitWarning(`Antopus: work after a commit failed: ${err instanceof Error ? err.message : String(err)}`, { type: 'AntopusWarning', code: 'ANTOPUS_AFTER_COMMIT' });
+    }
   }
 }
 

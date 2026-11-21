@@ -5,11 +5,16 @@ import { RecordCodec } from './storage/record.js';
 import { BufferPoolManager, DEFAULT_BUFFER_POOL_PAGES } from './storage/buffer_pool.js';
 import { Catalog, TableSchema } from './engine/catalog.js';
 import { QueryExecutor, QueryResult } from './engine/executor.js';
-import { ASTStatement, SQLParser } from './parser/sql.js';
+import { ASTStatement, SQLParser, splitStatements } from './parser/sql.js';
 import type { SqlLimits } from './engine/query.js';
 import type { ViewDef } from './engine/catalog.js';
 import { RLSEngine, SecurityAction, PolicyPredicate } from './rls/rls.js';
-import { Collection } from './collection/collection.js';
+import { Collection, type CollectionOptions } from './collection/collection.js';
+import { ChangeFeed, viewEvent, type ChangeEvent, type ChangeHandler, type WatchOptions } from './watch/feed.js';
+import { KeyValue, kvExpiredDue, sweepKv } from './kv/kv.js';
+import { DEFAULT_SWEEP_INTERVAL, Sweeper, type SweepTarget } from './maintenance/ttl.js';
+import { checkDatabase, type CheckProblem, type CheckResult } from './maintenance/check.js';
+import { checkBackupFile, copyPrefix, openElsewhere, restoreFile, syncFolder, type RestoreOptions } from './maintenance/backup.js';
 import { FileWal, LogChanges, MemoryLog, PageLog, StaleReadError, SyncMode, installLockExitHook } from './wal/wal.js';
 import { TransactionManager } from './storage/transactions.js';
 import { OrmClient, OrmEngine, OrmHost, createClient } from './orm/client.js';
@@ -111,6 +116,62 @@ export interface AntopusOptions {
    * Nothing here is loaded until a feature needs it.
    */
   ai?: AiOptions;
+  /**
+   * How often expired rows are deleted in the background, in ms (default 60 000; 0 turns the
+   * background sweep off). Expired rows ($ttl models, collections with { ttl }, key-value
+   * entries with a ttl) are hidden from reads at once either way; the sweep frees their space.
+   */
+  sweepInterval?: number;
+}
+
+/** What db.backup() returns */
+export interface BackupResult {
+  /** The backup file */
+  file: string;
+  /** Its size in bytes */
+  bytes: number;
+  /** The backup is encrypted (it is, exactly when the database is): the same key opens it */
+  encrypted: boolean;
+  /**
+   * The database is encrypted with an automatic key (encryption: true): this key file is
+   * needed to open the backup, and is not part of it. Keep a copy of it apart from the backup
+   * (Antopus.restore takes it as { keyFile }).
+   */
+  keyFile: string | null;
+  /**
+   * How the copy was made: 'snapshot' (copied while writers went on, no checkpoint started
+   * meanwhile) or 'locked' (other processes kept checkpointing, so the copy was made under the
+   * write lock).
+   */
+  method: 'snapshot' | 'locked' | 'memory';
+}
+
+/** Open databases of this process (backup/restore refuse to replace them; closed on exit) */
+const openDatabases = new Set<Antopus>();
+let closeOnExitInstalled = false;
+
+/**
+ * When the process has nothing left to do (beforeExit), open file databases are closed
+ * cleanly: committed changes are checkpointed into the database file and the log is removed.
+ * Installed once per process; it schedules work only while a database is still open, so it
+ * runs once per database and never keeps the process alive. (process.exit() and signals skip
+ * beforeExit: a lock held at process.exit() is released by the 'exit' hook, one left by a
+ * killed process is detected as stale, and the next open recovers from the log as usual.)
+ */
+function installCloseOnExit(): void {
+  if (closeOnExitInstalled) return;
+  closeOnExitInstalled = true;
+  process.on('beforeExit', () => {
+    const open = [...openDatabases];
+    openDatabases.clear();
+    for (const db of open) {
+      // Its files were deleted meanwhile (a temporary folder removed): there is nothing to save
+      if (!fs.existsSync(db.path)) continue;
+      db.close().catch(err => {
+        process.emitWarning(`Antopus: closing "${db.path}" on exit failed: ${err instanceof Error ? err.message : String(err)}`, { type: 'AntopusWarning', code: 'ANTOPUS_CLOSE_ON_EXIT' });
+      });
+    }
+  });
 }
 
 /** db.ai: the AI layer's maintenance and building blocks */
@@ -209,6 +270,11 @@ export class Antopus {
   private aiPromise: Promise<AiEngine> | null = null;
   /** Run after a rollback and when another process changed the file (AI layer caches) */
   private resetHooks: (() => void)[] = [];
+  /** Live queries (db.watch, db.<model>.watch) */
+  private feed: ChangeFeed;
+  /** The background sweep of expired rows */
+  private sweeper: Sweeper;
+  private kvStore: KeyValue | null = null;
   public readonly path: string;
   public readonly initPromise: Promise<void>;
   /** Blob storage: buckets of files with content type and size */
@@ -230,6 +296,8 @@ export class Antopus {
       throw new AiError('VALIDATION', 'The ai option must be an object: { embed?, chat?, cache?, hnsw? }');
     }
     this.aiOptions = opts.ai;
+    const sweepInterval = opts.sweepInterval ?? DEFAULT_SWEEP_INTERVAL;
+    if (typeof sweepInterval !== 'number' || !Number.isFinite(sweepInterval) || sweepInterval < 0) throw new Error(`sweepInterval must be a number of ms, 0 or more, got ${String(sweepInterval)}`);
     const cacheSize = opts.statementCacheSize ?? 500;
     if (!Number.isInteger(cacheSize) || cacheSize < 0) throw new Error(`statementCacheSize must be a whole number that is not negative, got ${cacheSize}`);
     this.statementCacheSize = cacheSize;
@@ -305,6 +373,44 @@ export class Antopus {
     txm.onRollback(async () => {
       for (const hook of this.resetHooks) hook();
     });
+    // Live queries: the executor reports row changes of watched tables; they are delivered after the commit
+    this.feed = new ChangeFeed({
+      txm,
+      executor: this.executor,
+      catalog,
+      rls: this.rls,
+      shared: log instanceof FileWal,
+      refresh: () => this.sync(),
+      read: async fn => {
+        await this.sync();
+        return this.consistentRead(fn);
+      },
+      transaction: fn => this.transaction(fn),
+      isClosed: () => this.closed,
+    });
+    this.executor.setChangeTap(this.feed);
+    this.resetHooks.push(() => this.feed.reset());
+    this.sweeper = new Sweeper(
+      {
+        transaction: fn => this.transaction(fn),
+        read: async fn => {
+          await this.sync();
+          return this.consistentRead(fn);
+        },
+        isClosed: () => this.closed,
+      },
+      sweepInterval
+    );
+    // Key-value entries with a ttl
+    this.sweeper.add({
+      name: 'the key-value store',
+      due: now => kvExpiredDue(catalog, now),
+      sweep: (batch, now) => sweepKv(catalog, batch, now),
+    });
+    if (log instanceof FileWal) {
+      openDatabases.add(this);
+      installCloseOnExit();
+    }
     // Property ids cached by the graph may belong to the rolled-back transaction
     txm.onRollback(async () => graphStore.reset());
     // The record of the field key may have been part of what was rolled back: look again next time
@@ -727,10 +833,8 @@ export class Antopus {
    * Execute one or multiple SQL statements
    */
   async exec(sql: string, securityContext?: any): Promise<void> {
-    const statements = sql
-      .split(';')
-      .map(s => s.trim())
-      .filter(s => s.length > 0);
+    // Split by the lexer: a ; inside a string, a quoted name or a comment does not end a statement
+    const statements = splitStatements(sql);
 
     for (const stmtSql of statements) {
       await this.executor.execute(this.parse(stmtSql), [], securityContext);
@@ -809,13 +913,101 @@ export class Antopus {
   /**
    * Access high-performance Document / Object-Store Collection
    */
-  collection<T extends Record<string, any> = Record<string, any>>(name: string): Collection<T> {
+  collection<T extends Record<string, any> = Record<string, any>>(name: string, options: CollectionOptions = {}): Collection<T> {
     let col = this.collections.get(name);
     if (!col) {
-      col = new Collection<T>(name, this.executor, this.catalog);
+      col = new Collection<T>(name, this.executor, this.catalog, options);
       this.collections.set(name, col);
+      if (col.ttl !== null) this.sweeper.add(col.sweepTarget());
+    } else if (options.ttl !== undefined && col.ttl === null) {
+      col.configure(options);
+      this.sweeper.add(col.sweepTarget());
+    } else {
+      col.configure(options);
     }
     return col as Collection<T>;
+  }
+
+  // ---------- Live queries ----------
+
+  /**
+   * Watch a table: `callback` gets every committed change of its rows, as
+   * `{ type: 'add' | 'set' | 'remove', row, old?, table }` (old: the row before a set).
+   * Returns the function that stops watching.
+   *
+   * - Called only after the change is committed (never for work that is rolled back), outside
+   *   the transaction and the write lock, in commit order. A slow callback holds up only later
+   *   events of this watcher, never a writer; what it throws goes to `onError` (or a process
+   *   warning).
+   * - Changes made by other processes arrive too, through polling every `pollMs` (default 250;
+   *   the timer never keeps the process alive, and stops with the last watcher).
+   * - With `context` (or through db.as(ctx).watch), only rows the context may SELECT under
+   *   row-level security are delivered: a row that comes into view is an add, one that goes out
+   *   of view a remove.
+   */
+  watch<R extends Record<string, any> = Record<string, any>>(table: string, callback: (event: ChangeEvent<R>) => void | Promise<void>, opts: WatchOptions & { context?: unknown } = {}): () => void {
+    if (typeof callback !== 'function') throw new TypeError('watch(table, callback): the callback must be a function');
+    const context = opts.context;
+    const rls = this.rls;
+    return this.subscribe(
+      table,
+      change => {
+        const event = viewEvent(change, row => rls.authorize(change.table, 'SELECT', context, row));
+        if (event) return callback({ ...event, table: change.table } as ChangeEvent<R>);
+      },
+      opts
+    );
+  }
+
+  /** @internal Raw committed row changes of a table (the ORM's watch builds on this) */
+  subscribe(table: string, handler: ChangeHandler, opts: WatchOptions = {}): () => void {
+    if (this.closed) throw new Error('The database is closed');
+    return this.feed.subscribe(table, handler, opts);
+  }
+
+  /** @internal Watchers active and whether the poll timer runs (tests) */
+  get watchState(): { watchers: number; polling: boolean } {
+    return { watchers: this.feed.watcherCount, polling: this.feed.timerActive };
+  }
+
+  // ---------- Key-value store ----------
+
+  /**
+   * The key-value store (table _antopus_kv): set / get / has / del / incr / keys / clear,
+   * namespaces with kv.ns(name), a time to live per key. Row-level security does not apply to
+   * it; db.as(ctx).kv is the same store. See KeyValue.
+   */
+  get kv(): KeyValue {
+    if (!this.kvStore) {
+      this.kvStore = new KeyValue({
+        catalog: this.catalog,
+        transaction: fn => this.transaction(fn),
+        read: async fn => {
+          await this.sync();
+          return this.consistentRead(fn);
+        },
+      });
+    }
+    return this.kvStore;
+  }
+
+  // ---------- Expiry ----------
+
+  /** @internal Have the background sweep delete expired rows of something (the ORM's $ttl models) */
+  addSweepTarget(target: SweepTarget): () => void {
+    return this.sweeper.add(target);
+  }
+
+  /**
+   * Delete expired rows now ($ttl models, collections with { ttl }, key-value entries with a
+   * ttl), in small transactions; returns how many were deleted. The background sweep does the
+   * same every sweepInterval ms.
+   */
+  async sweepExpired(): Promise<number> {
+    await this.initPromise;
+    if (this.closed) throw new Error('The database is closed');
+    if (this.txm.current()) throw new Error('sweepExpired() is not possible inside a transaction');
+    return this.sweeper.run();
   }
 
   /**
@@ -955,6 +1147,12 @@ export class Antopus {
             inTransaction: () => this.txm.current() !== null,
             isClosed: () => this.closed,
             onReset: fn => this.resetHooks.push(fn),
+            beforeCommit: (key, fn) => {
+              const tx = this.txm.current();
+              if (!tx) return false;
+              tx.beforeCommit.set(key, fn);
+              return true;
+            },
           },
           this.aiOptions
         );
@@ -1025,6 +1223,209 @@ export class Antopus {
     await this.initPromise;
     if (this.txm.current() || this.closed) return;
     await this.txm.exclusive(() => this.bpm.checkpoint());
+  }
+
+  // ---------- Backup, restore, check ----------
+
+  /**
+   * Copy the database into a backup file while the app keeps reading and writing. The backup
+   * is a complete database on its own (open it like any other), holding every transaction
+   * committed when the backup started.
+   *
+   * How: under the write lock, a checkpoint moves every committed change into the database
+   * file; the lock is then given back and the file is copied while writers go on (their
+   * commits only append to the log, and automatic checkpoints in this process wait until the
+   * copy is done). If another process checkpoints during the copy, the copy is made again; after
+   * three tries it is made under the write lock. The copy is written next to the target and
+   * renamed into place, so `file` is never half written.
+   *
+   * An encrypted database gives an encrypted backup that the same key opens. With an automatic
+   * key (encryption: true) the backup also needs the key file "<data folder>/keys/<id>.key",
+   * which is NOT copied into it (that would defeat the encryption): `keyFile` in the result
+   * says where it is; keep a copy of it apart from the backup.
+   *
+   * `file` may not be this database, nor a database that is open; an existing file is replaced.
+   */
+  async backup(file: string): Promise<BackupResult> {
+    if (typeof file !== 'string' || file === '') throw new TypeError('backup(file): file must be a path');
+    await this.initPromise;
+    if (this.closed) throw new Error('The database is closed');
+    if (this.txm.current()) throw new Error('backup() is not possible inside a transaction');
+    const target = nodePath.resolve(file);
+    if (this.path !== ':memory:') {
+      const own = nodePath.resolve(this.path);
+      if ([own, `${own}.wal`, `${own}.lock`, `${own}.conns`, `${own}.lock-wait`].includes(target)) {
+        throw new Error(`backup(file): "${target}" is this database (or one of its files); choose another file`);
+      }
+    }
+    Antopus.refuseOpen(target, 'backup(file)');
+    fs.mkdirSync(nodePath.dirname(target), { recursive: true });
+    const tmp = `${target}.${nodeCrypto.randomBytes(4).toString('hex')}.tmp`;
+    let method: BackupResult['method'];
+    try {
+      if (!(this.log instanceof FileWal) || !(this.vfs instanceof FileVFS)) {
+        // In memory: the committed pages, written out as a plain database file
+        method = 'memory';
+        await this.txm.exclusive(async () => {
+          const fd = fs.openSync(tmp, 'w', 0o600);
+          try {
+            const n = this.vfs.pageCount();
+            for (let id = 0; id < n; id++) fs.writeSync(fd, await this.vfs.readPage(id), 0, 4096, id * 4096);
+            fs.fsyncSync(fd);
+          } finally {
+            fs.closeSync(fd);
+          }
+        });
+      } else {
+        const log = this.log;
+        const source = nodePath.resolve(this.path);
+        const generation = () => log.changeToken().split(':')[0];
+        const snapshot = () =>
+          this.txm.exclusive(async () => {
+            await this.bpm.checkpoint();
+            return { gen: generation(), size: fs.statSync(source).size };
+          });
+        const hold = this.txm.holdCheckpoints();
+        try {
+          method = 'locked';
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const { gen, size } = await snapshot();
+            if (await copyPrefix(source, tmp, size, () => generation() === gen && !this.closed)) {
+              if (generation() === gen) {
+                method = 'snapshot';
+                break;
+              }
+            }
+          }
+          if (method !== 'snapshot') {
+            // Other processes keep checkpointing: copy while holding the write lock
+            await this.txm.exclusive(async () => {
+              await this.bpm.checkpoint();
+              await copyPrefix(source, tmp, fs.statSync(source).size);
+            });
+          }
+        } finally {
+          hold();
+        }
+      }
+      if (this.closed) throw new Error('The database was closed during the backup');
+      fs.renameSync(tmp, target);
+    } catch (err) {
+      fs.rmSync(tmp, { force: true });
+      throw err;
+    }
+    syncFolder(nodePath.dirname(target));
+    const keyFile = this.encryption?.source === KeySource.KeyFile ? keyFilePath(this.encryption.id) : null;
+    return { file: target, bytes: fs.statSync(target).size, encrypted: this.encryption !== null, keyFile, method };
+  }
+
+  /** A database that is open (here or in another process) must not be replaced */
+  private static refuseOpen(target: string, what: string): void {
+    for (const db of openDatabases) {
+      if (!db.closed && db.path !== ':memory:' && nodePath.resolve(db.path) === target) {
+        throw new Error(`${what}: "${target}" is a database that is open in this process; close it first`);
+      }
+    }
+    const pid = openElsewhere(target);
+    if (pid !== null) throw new Error(`${what}: "${target}" is a database that is open in another process (pid ${pid}); close it first`);
+  }
+
+  /**
+   * Put a backup (made by db.backup(), or a copy of a closed database file) in place of a
+   * database file. The target must not be open anywhere (close it first; this refuses
+   * otherwise). The backup is checked to be an Antopus database first; the copy is written
+   * next to the target and renamed over it, and the target's old log is removed (it belongs to
+   * the old file).
+   *
+   * Encrypted backups stay encrypted (open the target with the same key). A backup of a
+   * database with an automatic key needs that key file on this machine: if it is missing, pass
+   * a copy as { keyFile } and it is checked against the backup and installed.
+   */
+  static async restore(backup: string, target: string, opts: RestoreOptions = {}): Promise<{ file: string; bytes: number; encrypted: boolean }> {
+    if (typeof backup !== 'string' || backup === '' || typeof target !== 'string' || target === '') throw new TypeError('Antopus.restore(backup, target): both are file paths');
+    const from = nodePath.resolve(backup);
+    const to = nodePath.resolve(target);
+    if (from === to) throw new Error('Antopus.restore: the backup and the target are the same file');
+    Antopus.refuseOpen(to, 'Antopus.restore');
+    const { encrypted } = checkBackupFile(from, opts);
+    const bytes = await restoreFile(from, to);
+    return { file: to, bytes, encrypted };
+  }
+
+  /**
+   * Read the whole database and report problems: header and identity stamp, every page
+   * (encrypted: its authentication tag), every B-tree (page types, key order, child and leaf
+   * links, overflow chains, entry counts), pages used twice, the free list, rows that do not
+   * decode, and index entries against rows (missing, extra, pointing at the wrong row).
+   * Returns `{ ok, problems, stats }`; a healthy database gives `{ ok: true, problems: [] }`.
+   *
+   * Nothing is written. It reads what is committed; writers go on meanwhile (if one commits
+   * during the check, the check runs again, and after two tries under the write lock).
+   */
+  async check(): Promise<CheckResult> {
+    await this.initPromise;
+    if (this.closed) throw new Error('The database is closed');
+    if (this.txm.current()) throw new Error('check() is not possible inside a transaction');
+    const log = this.log;
+    const vfs = this.vfs;
+    const encryption = this.encryption;
+    const file = nodePath.resolve(this.path);
+    const run = () => {
+      vfs.refresh?.();
+      return checkDatabase({
+        pageCount: vfs.pageCount(),
+        encrypted: encryption !== null,
+        read: async id => log.committed(id) ?? (await vfs.readPage(id)),
+        extra: () => {
+          if (!encryption) return [];
+          const problems: CheckProblem[] = [];
+          try {
+            const info = inspectFile(file);
+            const current = info.encrypted && info.block ? parsePreamble(info.block, this.path) : null;
+            if (!current || !preambleMatches(current, encryption.dataKey)) {
+              problems.push({ kind: 'header', page: 0, message: 'The key block at the start of the file is not the one of this database (it was replaced or changed)' });
+            }
+          } catch (err) {
+            problems.push({ kind: 'header', page: 0, message: `The key block at the start of the file is damaged: ${err instanceof Error ? err.message : String(err)}` });
+          }
+          return problems;
+        },
+      });
+    };
+    if (!(log instanceof FileWal)) return this.txm.exclusive(run);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await this.refresh();
+      const before = log.changeToken();
+      const result = await run();
+      if (log.changeToken() === before) return result;
+    }
+    return this.txm.exclusive(run);
+  }
+
+  /**
+   * Check a database file (see db.check()): it is opened, checked and closed. A file that
+   * cannot even be opened gives one problem saying why. Pass encryptionKey for an encrypted
+   * file (not needed when its key is in an automatic key file).
+   */
+  static async check(filePath: string, options: { encryptionKey?: KeyInput } = {}): Promise<CheckResult> {
+    if (!fs.existsSync(filePath)) throw new Error(`Database file "${nodePath.resolve(filePath)}" does not exist`);
+    const db = new Antopus({ path: filePath, sweepInterval: 0, ...(options.encryptionKey !== undefined ? { encryptionKey: options.encryptionKey } : {}) });
+    try {
+      await db.initPromise;
+    } catch (err) {
+      await db.close().catch(() => {});
+      if (err instanceof EncryptionError && (err.code === 'WRONG_KEY' || err.code === 'KEY_REQUIRED')) throw err;
+      return {
+        ok: false,
+        problems: [{ kind: 'header', message: `The database cannot be opened: ${err instanceof Error ? err.message : String(err)}` }],
+        stats: { pages: 0, usedPages: 0, freePages: 0, unusedPages: 0, tables: 0, indexes: 0, rows: 0, encrypted: inspectFile(filePath).encrypted },
+      };
+    }
+    try {
+      return await db.check();
+    } finally {
+      await db.close();
+    }
   }
 
   /**
@@ -1200,21 +1601,41 @@ export class Antopus {
     return { before, after: fs.statSync(file).size };
   }
 
+  private closing: Promise<void> | null = null;
+
   /**
-   * Graceful database shutdown
+   * Graceful database shutdown: watchers and the expiry sweep stop, a transaction left open
+   * with BEGIN is rolled back, committed changes are checkpointed into the database file and
+   * the log is removed. Calling it again (also while it runs) does nothing more.
    */
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closed && !this.closing) return Promise.resolve();
+    if (!this.closing) {
+      const closing = this.closeNow();
+      this.closing = closing;
+      // A close that failed may be tried again
+      closing.catch(() => {
+        if (this.closing === closing) this.closing = null;
+      });
+    }
+    return this.closing;
+  }
+
+  private async closeNow(): Promise<void> {
     if (this.closed) return;
     if (this.studioServer) {
       await this.studioServer.stop();
       this.studioServer = null;
     }
     await this.initPromise.catch(() => {});
+    openDatabases.delete(this);
     if (this.initFailed) {
       // The database never opened (wrong or missing key, not a database, ...): nothing was
       // changed, and nothing is changed now. In particular its log is not checkpointed or
       // deleted by a connection that could not read it.
       this.closed = true;
+      await this.sweeper.stop();
+      await this.feed.stop();
       await this.vfs.close().catch(() => {});
       if (this.log instanceof FileWal) await this.log.closeUnopened();
       else this.log.close();
@@ -1223,8 +1644,11 @@ export class Antopus {
     }
     await this.storage.idle();
     if (this.aiPromise) await (await this.aiPromise.catch(() => null))?.stop();
+    await this.sweeper.stop();
     // A transaction left open with BEGIN is rolled back, like any database connection closing
     if (this.txm.inExplicitTransaction) await this.txm.rollback();
+    // Watchers stop; this connection's registrations for other processes' changes are removed
+    await this.feed.stop();
     this.closed = true;
     await this.txm.exclusive(async () => {
       await this.bpm.checkpoint();
@@ -1361,6 +1785,16 @@ export class ScopedDB {
   ask(question: string, opts: AskOptions = {}): Promise<AskResult> {
     return this.db.askWith(question, opts, this.context, null);
   }
+
+  /** Watch a table; only rows this context may SELECT are delivered (see Antopus.watch) */
+  watch<R extends Record<string, any> = Record<string, any>>(table: string, callback: (event: ChangeEvent<R>) => void | Promise<void>, opts: WatchOptions = {}): () => void {
+    return this.db.watch<R>(table, callback, { ...opts, context: this.context });
+  }
+
+  /** The key-value store: the same as db.kv (row-level security does not apply to it) */
+  get kv(): KeyValue {
+    return this.db.kv;
+  }
 }
 
 export * from './storage/constants.js';
@@ -1368,6 +1802,12 @@ export * from './storage/record.js';
 export * from './btree/btree.js';
 export * from './rls/rls.js';
 export * from './collection/collection.js';
+export { KeyValue, KV_TABLE, KV_TTL_TABLE, MAX_KV_KEY_BYTES, MAX_KV_NAMESPACE, MAX_KV_VALUE_BYTES } from './kv/kv.js';
+export type { KvValue, KvSetOptions } from './kv/kv.js';
+export { CHANGES_TABLE, WATCHERS_TABLE } from './watch/feed.js';
+export type { ChangeEvent, WatchOptions } from './watch/feed.js';
+export type { CheckResult, CheckProblem, CheckProblemKind } from './maintenance/check.js';
+export type { RestoreOptions } from './maintenance/backup.js';
 export * from './parser/sql.js';
 export * from './blob/storage.js';
 export * from './blob/http.js';

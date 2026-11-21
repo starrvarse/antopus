@@ -127,6 +127,11 @@ export function readKeyFile(id: string): Buffer | null {
     if (err?.code === 'ENOENT') return null;
     throw new EncryptionError('KEY_FILE', `The key file "${file}" could not be read (${err?.code ?? 'error'})`);
   }
+  return parseKeyFileText(text, file);
+}
+
+/** The key in the text of a key file (as made by createKeyFile); KEY_FILE error if it holds none */
+export function parseKeyFileText(text: string, file: string): Buffer {
   const body = text.trim();
   const hex = body.startsWith(KEY_FILE_PREFIX) ? body.slice(KEY_FILE_PREFIX.length) : '';
   if (!HEX_KEY.test(hex)) throw new EncryptionError('KEY_FILE', `The key file "${file}" is damaged (it does not hold a key)`);

@@ -57,6 +57,11 @@ export interface VectorOptions {
   /** Keep HNSW graphs at all (default true) */
   enabled: boolean;
   params: Partial<HnswParams>;
+  /**
+   * Register work to run once just before the caller's transaction commits (under the same
+   * key only once). Returns false when there is no transaction: the work is then done at once.
+   */
+  beforeCommit?: (key: unknown, fn: () => Promise<void>) => boolean;
 }
 
 export interface Hit {
@@ -129,18 +134,76 @@ function dot(a: Float32Array, b: Float32Array): number {
   return s;
 }
 
+/**
+ * What is kept in memory for one index: decoded HNSW nodes and 8-bit vectors (caches, dropped
+ * when they grow past MAX_CACHE), and the nodes the running transaction changed (`dirty`, null =
+ * deleted). One insert changes the neighbour lists of ~30 other nodes, and a batch of inserts
+ * changes the same lists again and again: they are kept here and each written once, just
+ * before the commit (see VectorStore.flush). Reads look in `dirty` first. A rollback drops them
+ * with the rest (reset).
+ */
+interface IndexCache {
+  nodes: Map<string, HnswNode>;
+  quant: Map<string, StoredVector>;
+  dirty: Map<string, HnswNode | null>;
+}
+
 export class VectorStore {
   private entries: Map<string, { def: VectorDef; state: VectorState }> | null = null;
-  private nodes = new Map<string, HnswNode>();
-  private quant = new Map<string, StoredVector>();
+  /** In-memory state of each index, by index name (see IndexCache) */
+  private caches = new Map<string, IndexCache>();
+  /** Indexes whose registry row (count, entry node) changed in the running transaction */
+  private dirtyState = new Set<string>();
+  private readonly flushHook = () => this.flush();
 
   constructor(private catalog: Catalog, readonly options: VectorOptions) {}
 
   /** Forget cached state (after a rollback, or when another process changed the file) */
   reset(): void {
     this.entries = null;
-    this.nodes.clear();
-    this.quant.clear();
+    this.caches.clear();
+    this.dirtyState.clear();
+  }
+
+  private cacheOf(name: string): IndexCache {
+    let c = this.caches.get(name);
+    if (!c) this.caches.set(name, (c = { nodes: new Map(), quant: new Map(), dirty: new Map() }));
+    return c;
+  }
+
+  /** Have flush() run before the transaction commits; without a transaction, run it now */
+  private deferFlush(): void | Promise<void> {
+    if (this.options.beforeCommit?.(this, this.flushHook)) return;
+    return this.flush();
+  }
+
+  /**
+   * Write what the transaction changed: each changed HNSW node once (in key order, which keeps
+   * the B-tree writes on neighbouring pages), then each changed registry row once. Runs inside
+   * the transaction, so it commits (or rolls back) with the vectors.
+   */
+  async flush(): Promise<void> {
+    for (const [name, c] of this.caches) {
+      if (c.dirty.size === 0) continue;
+      const dirty = [...c.dirty].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      c.dirty.clear();
+      const e = this.entries?.get(name);
+      const t = e && this.table(`_antopus_hnsw_${e.def.tables}`);
+      if (!t) continue;
+      for (const [id, node] of dirty) {
+        if (node) await t.btree.insert(id, RecordCodec.encode([id, node.level, node.links as any]), true);
+        else await t.btree.delete(id);
+      }
+    }
+    const names = [...this.dirtyState];
+    this.dirtyState.clear();
+    for (const name of names) if (this.entries?.has(name)) await this.save(name);
+  }
+
+  /** The registry row of an index changed: written once per transaction (see flush) */
+  private async stateChanged(name: string): Promise<void> {
+    this.dirtyState.add(name);
+    await this.deferFlush();
   }
 
   private table(name: string): TableSchema | undefined {
@@ -218,8 +281,9 @@ export class VectorStore {
     e.def.model = model;
     e.def.dims = dims;
     e.state = { count: 0, entry: null, level: 0 };
-    this.nodes.clear();
-    this.quant.clear();
+    // Changes not yet written belong to the tree that was just emptied
+    this.caches.delete(name);
+    this.dirtyState.delete(name);
     await this.save(name);
   }
 
@@ -240,53 +304,65 @@ export class VectorStore {
     const t = e.def.tables;
     const nodes = this.table(`_antopus_hnsw_${t}`);
     if (!nodes) return null;
-    const key = (id: string) => name + SEP + id;
-    const remember = <V>(map: Map<string, V>, k: string, v: V) => {
-      if (map.size >= MAX_CACHE) map.clear();
-      map.set(k, v);
+    const c = this.cacheOf(name);
+    const remember = (id: string, node: HnswNode) => {
+      if (c.nodes.size >= MAX_CACHE) c.nodes.clear();
+      c.nodes.set(id, node);
+    };
+    const readNode = async (id: string): Promise<HnswNode | null> => {
+      const raw = await nodes.btree.get(id);
+      if (!raw) return null;
+      const [, level, links] = RecordCodec.decode(raw) as [string, number, string[][]];
+      const node = { level, links };
+      remember(id, node);
+      return node;
     };
     const storage: HnswStorage = {
-      getNode: async id => {
-        const k = key(id);
-        const hit = this.nodes.get(k);
-        if (hit) return hit;
-        const raw = await nodes.btree.get(id);
-        if (!raw) return null;
-        const [, level, links] = RecordCodec.decode(raw) as [string, number, string[][]];
-        const node = { level, links };
-        remember(this.nodes, k, node);
-        return node;
+      getNode: id => {
+        const dirty = c.dirty.get(id);
+        if (dirty !== undefined) return dirty;
+        return c.nodes.get(id) ?? readNode(id);
       },
-      putNode: async (id, node) => {
-        remember(this.nodes, key(id), node);
-        await nodes.btree.insert(id, RecordCodec.encode([id, node.level, node.links as any]), true);
+      putNode: (id, node) => {
+        remember(id, node);
+        c.dirty.set(id, node);
+        return this.deferFlush();
       },
-      deleteNode: async id => {
-        this.nodes.delete(key(id));
-        await nodes.btree.delete(id);
+      deleteNode: id => {
+        c.nodes.delete(id);
+        c.dirty.set(id, null);
+        return this.deferFlush();
       },
       vector: id => this.quantized(name, id),
       entry: () => ({ id: e.state.entry, level: e.state.level }),
       setEntry: async (id, level) => {
         e.state.entry = id;
         e.state.level = level;
+        await this.stateChanged(name);
       },
       findTopNode: async () => {
+        // Stored nodes, as changed by the running transaction
         let best: { id: string; level: number } | null = null;
         for await (const entry of nodes.btree.scan()) {
           const [id, level] = RecordCodec.decode(entry.value) as [string, number];
+          if (c.dirty.has(id)) continue;
           if (!best || level > best.level) best = { id, level };
         }
+        for (const [id, node] of c.dirty) if (node && (!best || node.level > best.level)) best = { id, level: node.level };
         return best;
       },
     };
     return new Hnsw(storage, this.options.params);
   }
 
-  private async quantized(name: string, id: string): Promise<StoredVector | null> {
-    const k = name + SEP + id;
-    const hit = this.quant.get(k);
+  /** The 8-bit vector of a node: from the cache without a promise (the HNSW walk's hot loop), else read */
+  private quantized(name: string, id: string): StoredVector | null | Promise<StoredVector | null> {
+    const hit = this.caches.get(name)?.quant.get(id);
     if (hit) return hit;
+    return this.readQuantized(name, id);
+  }
+
+  private async readQuantized(name: string, id: string): Promise<StoredVector | null> {
     const e = this.load().get(name);
     const t = e && this.table(`_antopus_vq_${e.def.tables}`);
     if (!t) return null;
@@ -294,8 +370,9 @@ export class VectorStore {
     if (!raw) return null;
     const [, bytes, scale] = RecordCodec.decode(raw) as [string, Uint8Array, number];
     const v = { q: new Int8Array(new Uint8Array(bytes).buffer), scale };
-    if (this.quant.size >= MAX_CACHE) this.quant.clear();
-    this.quant.set(k, v);
+    const quant = this.cacheOf(name).quant;
+    if (quant.size >= MAX_CACHE) quant.clear();
+    quant.set(id, v);
     return v;
   }
 
@@ -323,13 +400,13 @@ export class VectorStore {
     const hnsw = this.hnswFor(name);
     if (existed && hnsw) await hnsw.remove(id);
     const q = quantizeUnit(v);
-    this.quant.set(name + SEP + id, q);
+    this.cacheOf(name).quant.set(id, q);
     await vq.btree.insert(id, RecordCodec.encode([id, bytesOf(q.q), q.scale]), true);
     await vf.btree.insert(id, RecordCodec.encode([id, bytesOf(v)]), true);
     if (hnsw) await hnsw.insert(id, v);
     if (e.def.dims === null) e.def.dims = v.length;
     if (!existed) e.state.count++;
-    await this.save(name);
+    await this.stateChanged(name);
   }
 
   async has(name: string, id: string): Promise<boolean> {
@@ -350,9 +427,9 @@ export class VectorStore {
     if (hnsw) await hnsw.remove(id);
     await vq.btree.delete(id);
     await this.table(`_antopus_vf_${e.def.tables}`)?.btree.delete(id);
-    this.quant.delete(name + SEP + id);
+    this.caches.get(name)?.quant.delete(id);
     e.state.count = Math.max(0, e.state.count - 1);
-    await this.save(name);
+    await this.stateChanged(name);
     return true;
   }
 

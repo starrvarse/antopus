@@ -62,6 +62,8 @@ export interface AiHost {
   isClosed(): boolean;
   /** Called after a rollback and when another process changed the file */
   onReset(fn: () => void): void;
+  /** Run fn once just before the current transaction commits (false: no transaction) */
+  beforeCommit?(key: unknown, fn: () => Promise<void>): boolean;
 }
 
 /** One embed-marked field of an ORM model */
@@ -155,6 +157,7 @@ export class AiEngine {
     const threshold = h === false ? Infinity : h?.threshold ?? 10_000;
     if (h !== false && h !== undefined && (typeof h !== 'object' || !(threshold >= 0))) throw new AiError('VALIDATION', 'ai.hnsw must be false or { threshold?, m?, efConstruction?, efSearch? }');
     this.store = new VectorStore(host.catalog, {
+      beforeCommit: host.beforeCommit ? (key, fn) => host.beforeCommit!(key, fn) : undefined,
       threshold,
       enabled: h !== false,
       params: h ? { m: h.m ?? DEFAULT_HNSW.m, efConstruction: h.efConstruction ?? DEFAULT_HNSW.efConstruction, efSearch: h.efSearch ?? DEFAULT_HNSW.efSearch } : {},

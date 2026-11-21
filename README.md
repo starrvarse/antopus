@@ -345,8 +345,8 @@ whose link back is required is refused. Links can only name records the caller c
   only for records the context can see.
 - `$ttl: 'expiresAt'` names a date field (added as `date?` if the model lacks it, and indexed):
   a record whose date is now or earlier is hidden from every read at once, also from relation
-  loads. Expired records stay in the table until they are cleaned up (a background sweep comes in
-  a later release).
+  loads. The background sweep then deletes it for good (see [Expiry (TTL)](#expiry-ttl)), the
+  way `remove(x, { hard: true })` would.
 
 Errors are `OrmError`s with a `code` (`NOT_FOUND`, `UNIQUE`, `VALIDATION`, `FOREIGN_KEY`,
 `RESTRICT`, `SCHEMA`) and a message naming the model, the field and the value
@@ -454,6 +454,11 @@ await db.query('SELECT team_id, COUNT(*) AS n, AVG(json_extract(profile, ?)) AS 
 await db.query('SELECT * FROM users WHERE UPPER(email) = UPPER(?);', ['ALICE@example.com']);
 await db.run('UPDATE users SET id = 100 WHERE id = 1;');   // primary keys can change; indexes follow
 ```
+
+Strings take a quote doubled, as in standard SQL (`'it''s'`), or escaped with a backslash
+(`'it\'s'`). Comments are `-- to the end of the line` and `/* ... */`. `db.exec()` runs a script
+of several statements, split at the `;` that end them: a `;` inside a string, a quoted name or a
+comment does not split anything.
 
 <details>
 <summary><b>Supported SQL</b></summary>
@@ -615,7 +620,147 @@ const orders = db.collection('orders');
 const order = await orders.insert({ customer: 'Alice', total: 149.99, shipping: { city: 'Tokyo', status: 'shipped' } });
 const found = await orders.findById(order._id);          // O(log n)
 const big = await orders.find({ 'shipping.status': 'shipped', total: { $gt: 100 } });   // $gt $lt $in $ne …
+
+// Documents that expire: hidden once their time is up, deleted by the background sweep
+const cache = db.collection('cache', { ttl: 'expiresAt' });
+await cache.insert({ key: 'rates', value: [1, 2], expiresAt: Date.now() + 60_000 });  // ms, a Date, or date text
 ```
+
+---
+
+## Live queries
+
+Get every committed change of a table, or of the records a filter matches:
+
+```typescript
+const stop = db.post.watch({ published: true }, ({ type, row, old }) => {
+  // type: 'add' | 'set' | 'remove'; row: the record (as it was, for remove); old: before a 'set'
+});
+db.watch('orders', e => console.log(e.type, e.row));   // a table, raw rows
+stop();                                                // the function watch() returns stops it
+```
+
+- **After the commit only.** A callback runs once the change is committed and on disk, never for
+  work that is rolled back, and never inside the transaction or the write lock: a slow or failing
+  callback cannot hold up or break a writer. Events of one watcher arrive in commit order. What a
+  callback throws (or rejects with) goes to `onError`, or else becomes a process warning.
+- **Other processes too.** Changes committed by other processes arrive by polling every `pollMs`
+  (default 250 ms). The timer never keeps the process alive and stops when the last watcher
+  leaves. A process that watches a table says so in `_antopus_watchers`; only then do writers in
+  other processes also note their changes of that table in `_antopus_changes` (in the same
+  transaction; kept a few minutes). In a single process, watching costs no I/O.
+- **What "matches" means.** With a filter (or row-level security through `db.as(ctx)`), a record
+  that comes into view is an `add`, one that changes and stays in view a `set`, and one that leaves
+  it (removed, soft-deleted, expired, or changed to no longer match) a `remove`. A context never
+  sees rows it may not read, not even as `old`. Model watchers get records shaped like `find()`
+  returns them (decrypted fields, no passwords); `db.watch(table)` gets the stored columns.
+
+```typescript
+db.as({ tenant: 7 }).watch('invoices', e => notify(e), { pollMs: 100, onError: err => log(err) });
+```
+
+---
+
+## Key-value store
+
+A key-value store in the same file, with the same transactions:
+
+```typescript
+await db.kv.set('config', { theme: 'dark' });
+await db.kv.set('session:abc', { user: 1 }, { ttl: 30 * 60_000 });   // expires in 30 minutes
+await db.kv.get('config');            // { theme: 'dark' }; undefined when missing or expired
+await db.kv.has('session:abc');
+await db.kv.incr('visits');           // 1, 2, 3 ...; atomic, even across processes
+await db.kv.del('config');
+await db.kv.keys('session:');         // keys with that prefix (not expired), in order
+
+const sessions = db.kv.ns('sessions');   // a namespace: its own keys
+await sessions.set('abc', { user: 1 });
+await sessions.clear();                  // only this namespace
+```
+
+- Values are anything JSON can hold (they come back as `JSON.parse(JSON.stringify(value))` would
+  give them) or a `Uint8Array`. Up to 16 MiB per value; keys up to 512 bytes (UTF-8).
+- A key whose `ttl` (ms) has passed reads as missing at once; the background sweep removes it.
+  `set` without `ttl` stores a key that never expires; `incr` keeps the expiry the key has.
+- Every call is a transaction, or joins the one you are in (`db.transaction`, `$tx`).
+- Row-level security does not apply to the key-value store: `db.as(ctx).kv` is the same store.
+  Keep per-user data apart with namespaces, and check access in your code.
+- Stored in the tables `_antopus_kv` and `_antopus_kv_ttl` (keys by expiry time).
+
+---
+
+## Expiry (TTL)
+
+Three things expire: `$ttl` models of the simple API, collections opened with `{ ttl: field }`,
+and key-value entries set with a `ttl`. Expired rows are hidden from every read **at once**; a
+background sweep deletes them to free the space:
+
+- it runs every `sweepInterval` ms (option of `new Antopus()` / `antopus()`, default 60 000;
+  `0` turns it off) on a timer that never keeps the process alive;
+- it first checks, with a plain read, whether anything is due, and only then takes the write lock;
+- it deletes in small batches (100 rows per transaction) with a pause in between, so other
+  writers get their turn; the rows are looked up under the write lock, so processes sweeping the
+  same file never delete a row twice; a database locked by another process is left for the next
+  round;
+- `await db.sweepExpired()` runs it now and returns how many rows were deleted.
+
+It works the same on encrypted databases.
+
+---
+
+## Backup, restore and check
+
+```typescript
+const b = await db.backup('./backups/shop-2026-11-21.arifdb');   // while the app keeps writing
+await Antopus.restore('./backups/shop-2026-11-21.arifdb', './shop.arifdb');   // the target must be closed
+const report = await db.check();   // { ok: true, problems: [], stats } when all is well
+```
+
+**`db.backup(file)`** copies the database into a file that is a complete database on its own,
+holding every transaction committed when the backup started. How it stays consistent without
+stopping the app: under the write lock, a checkpoint moves every committed change into the
+database file; then the lock is given back and the file is copied while writers go on. Between
+checkpoints, commits only append to the log (`<file>.wal`), so the copied bytes do not change;
+automatic checkpoints of this process wait until the copy is done, and if another process
+checkpoints meanwhile, the copy is made again (after three tries, under the write lock). The copy
+is written next to the target and renamed into place, so the target is never half written. The
+result says `{ file, bytes, encrypted, keyFile, method }`. An in-memory database backs up to a
+plain database file.
+
+**Encrypted databases** give encrypted backups: the same key opens them (a byte-for-byte copy
+keeps the file id and the wrapped data key). A database encrypted with an automatic key
+(`encryption: true`) needs its key file `<data folder>/keys/<id>.key` to open; the backup never
+contains it (that would defeat the encryption). `backup()` returns its path as `keyFile`: keep a
+copy of it apart from the backups. Restoring such a backup on a machine without the key file
+fails with `KEY_REQUIRED` unless you pass the copy: `Antopus.restore(backup, target, { keyFile })`
+checks that it opens the backup and installs it.
+
+**`Antopus.restore(backup, target)`** checks that the backup is an Antopus database, refuses a
+target that is open (in this process or another one), removes the target's old log (it belongs
+to the old file), and puts the backup in place with the same copy-and-rename.
+
+**`db.check()`** reads the whole database and changes nothing. It verifies the header (magic,
+format, identity stamp, flags, and for an encrypted file its key block), that every page can be
+read (encrypted: every page's authentication tag, also of unused pages), every B-tree (page
+types, cells inside their page, keys in order and inside their parent's range, child and leaf
+links, overflow chains, entry counts against the catalog), that no page is used twice (two trees,
+a tree and the free list, a loop), the free list, that rows decode and sit under their own primary
+key, and that indexes agree with rows (missing entries, entries for no row, unique entries
+pointing at the wrong row). Each problem has a `kind`, a `message` naming the page, table or index,
+and `page` / `table` / `index`. Pages that nothing uses (left by `DROP TABLE` until
+`Antopus.compact()`) are counted in `stats.unusedPages`, not reported. Writers may go on while it
+runs (a check that overlaps a commit is run again, the last time under the write lock).
+`Antopus.check(file, { encryptionKey? })` opens, checks and closes a file.
+
+### Closing
+
+`db.close()` checkpoints everything into the database file and removes the log. A database
+still open when the process has nothing left to do is closed the same way on `beforeExit`; that
+never keeps the process alive, runs once per database, and is skipped for databases already
+closed. (`process.exit()` and signals skip `beforeExit`: a write lock held at `process.exit()`
+is still released, one left by a killed process is detected as stale, and the next open recovers
+committed work from the log as usual.)
 
 ---
 

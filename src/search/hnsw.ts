@@ -34,8 +34,9 @@ export type MaybePromise<T> = T | Promise<T>;
 
 export interface HnswStorage {
   getNode(id: string): MaybePromise<HnswNode | null>;
-  putNode(id: string, node: HnswNode): Promise<void>;
-  deleteNode(id: string): Promise<void>;
+  /** Store a node (may answer without a promise when the write is only noted, to be done at commit) */
+  putNode(id: string, node: HnswNode): MaybePromise<void>;
+  deleteNode(id: string): MaybePromise<void>;
   /** The stored vector of a node (null when it is gone) */
   vector(id: string): MaybePromise<StoredVector | null>;
   /** The entry node and the top layer */
@@ -159,6 +160,11 @@ export class Hnsw {
     return this.storage.getNode(id);
   }
 
+  /** putNode, awaited only when the storage answers with a promise */
+  private put(id: string, node: HnswNode): MaybePromise<void> {
+    return this.storage.putNode(id, node);
+  }
+
   private maxLinks(level: number): number {
     return level === 0 ? this.params.m * 2 : this.params.m;
   }
@@ -248,7 +254,7 @@ export class Hnsw {
     const entry = this.storage.entry();
     const entryVector = entry.id === null ? null : await this.vec(entry.id);
     if (entry.id === null || !entryVector) {
-      await this.storage.putNode(id, node);
+      await this.put(id, node);
       await this.storage.setEntry(id, level);
       return;
     }
@@ -258,38 +264,79 @@ export class Hnsw {
       const found = (await this.searchLayer(score, points, this.params.efConstruction, l)).filter(s => s.id !== id);
       const neighbours = await this.selectNeighbours(found, this.maxLinks(l));
       node.links[l] = neighbours.map(n => n.id);
+      this.linkScores.set(node.links[l], neighbours.map(n => n.score));
       for (const n of neighbours) await this.linkBack(n.id, id, stored, l);
       if (found.length) points = found;
     }
-    await this.storage.putNode(id, node);
+    await this.put(id, node);
     if (level > entry.level) await this.storage.setEntry(id, level);
   }
 
+  /**
+   * Scores (similarity to the owner) of the links in a link list, by the list itself. A list
+   * that is replaced gets new scores on first need, so they can never belong to other links.
+   * Kept only in memory: they save scoring every link again each time a full list takes one more.
+   */
+  private linkScores = new WeakMap<string[], number[]>();
+
   /** Add `id` to the links of `owner` on a layer, pruning to the most useful links when full */
   private async linkBack(owner: string, id: string, vector: StoredVector, level: number): Promise<void> {
-    const node = await this.node(owner);
+    const gotNode = this.node(owner);
+    const node = gotNode instanceof Promise ? await gotNode : gotNode;
     if (!node || node.level < level) return;
     const links = node.links[level];
     if (links.includes(id)) return;
-    links.push(id);
-    if (links.length > this.maxLinks(level)) {
-      const base = await this.vec(owner);
-      if (base) {
-        const scored: Scored[] = [];
-        for (const other of links) {
-          const got = other === id ? vector : this.vec(other);
-          const v = got instanceof Promise ? await got : got;
-          if (v) scored.push({ id: other, score: dotQQ(base, v) });
-        }
-        scored.sort((a, b) => b.score - a.score);
-        // Keep the closest (the diversity heuristic is used when a node is inserted; here it would cost
-        // a comparison of every pair of links on every insert)
-        node.links[level] = scored.slice(0, this.maxLinks(level)).map(s => s.id);
-      } else {
-        node.links[level] = links.slice(0, this.maxLinks(level));
+    const max = this.maxLinks(level);
+    if (links.length < max) {
+      links.push(id);
+      const known = this.linkScores.get(links);
+      if (known) {
+        // Keep the scores in step when they are known (the owner's vector is needed for the new one)
+        const gotBase = this.vec(owner);
+        const base = gotBase instanceof Promise ? await gotBase : gotBase;
+        if (base) known.push(dotQQ(base, vector));
+        else this.linkScores.delete(links);
+      }
+      const pending = this.put(owner, node);
+      if (pending) await pending;
+      return;
+    }
+    const gotBase = this.vec(owner);
+    const base = gotBase instanceof Promise ? await gotBase : gotBase;
+    if (!base) {
+      node.links[level] = [...links, id].slice(0, max);
+      const pending = this.put(owner, node);
+      if (pending) await pending;
+      return;
+    }
+    let scores = this.linkScores.get(links);
+    if (!scores || scores.length !== links.length) {
+      scores = [];
+      for (const other of links) {
+        const got = this.vec(other);
+        const v = got instanceof Promise ? await got : got;
+        // A link to a node that is gone scores lowest, so it is the first to go
+        scores.push(v ? dotQQ(base, v) : -Infinity);
       }
     }
-    await this.storage.putNode(owner, node);
+    // Keep the closest: the new link replaces the weakest one, if it is closer (the diversity
+    // heuristic is used when a node is inserted; here it would cost a comparison of every pair
+    // of links on every insert)
+    const score = dotQQ(base, vector);
+    let worst = 0;
+    for (let i = 1; i < scores.length; i++) if (scores[i] < scores[worst]) worst = i;
+    if (score <= scores[worst]) {
+      this.linkScores.set(links, scores);
+      return;
+    }
+    const nextLinks = links.slice();
+    const nextScores = scores.slice();
+    nextLinks[worst] = id;
+    nextScores[worst] = score;
+    node.links[level] = nextLinks;
+    this.linkScores.set(nextLinks, nextScores);
+    const pending = this.put(owner, node);
+    if (pending) await pending;
   }
 
   /**
@@ -319,7 +366,7 @@ export class Hnsw {
           scored.sort((a, b) => b.score - a.score);
           other.links[l] = (await this.selectNeighbours(scored, this.maxLinks(l))).map(s => s.id);
         }
-        await this.storage.putNode(n, other);
+        await this.put(n, other);
       }
     }
     await this.storage.deleteNode(id);

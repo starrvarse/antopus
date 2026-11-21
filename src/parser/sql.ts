@@ -308,6 +308,13 @@ export class SQLLexer {
         continue;
       }
 
+      // Block comment /* ... */ (not nested, as in standard SQL); an unclosed one runs to the end
+      if (ch === '/' && this.input[this.pos + 1] === '*') {
+        const close = this.input.indexOf('*/', this.pos + 2);
+        this.pos = close === -1 ? len : close + 2;
+        continue;
+      }
+
       // Parameter ?
       if (ch === '?') {
         tokens.push({ type: TokenType.PARAMETER, value: '?', pos: this.pos++, index: params++ });
@@ -319,9 +326,22 @@ export class SQLLexer {
         const quote = ch;
         const start = ++this.pos;
         let str = '';
-        while (this.pos < len && this.input[this.pos] !== quote) {
-          if (this.input[this.pos] === '\\') {
+        for (;;) {
+          if (this.pos >= len) break;
+          const c = this.input[this.pos];
+          if (c === quote) {
+            // A doubled quote inside the string is one quote character (standard SQL: 'it''s')
+            if (this.input[this.pos + 1] === quote) {
+              str += quote;
+              this.pos += 2;
+              continue;
+            }
+            break;
+          }
+          if (c === '\\') {
+            // The backslash escape stays as before: \' is a quote, \\ a backslash
             this.pos++;
+            if (this.pos >= len) break;
           }
           str += this.input[this.pos++];
         }
@@ -457,6 +477,29 @@ const MAX_NESTING = 120;
 const MAX_CHAIN = 1000;
 /** Tables in one FROM */
 const MAX_JOINS = 64;
+
+/**
+ * Split a script into its statements at the `;` that end them. The lexer finds them, so a `;`
+ * inside a string ('a;b'), a quoted name ("a;b") or a comment (-- a;b, /* a;b *\/) does not
+ * split anything. Statements that are empty or hold only comments are left out.
+ */
+export function splitStatements(sql: string): string[] {
+  const text = sql.trim();
+  const out: string[] = [];
+  let start = 0;
+  let tokens = 0;
+  for (const token of new SQLLexer(text).tokenize()) {
+    const end = token.type === TokenType.EOF;
+    if (end || (token.type === TokenType.SYMBOL && token.value === ';')) {
+      if (tokens > 0) out.push(text.slice(start, end ? text.length : token.pos).trim());
+      start = token.pos + 1;
+      tokens = 0;
+    } else {
+      tokens++;
+    }
+  }
+  return out;
+}
 
 export class SQLParser {
   private tokens: Token[] = [];

@@ -178,6 +178,17 @@ interface RowSource {
 /** Called after a row is written: (null, row) insert, (old, new) update, (old, null) delete */
 export type RowListener = (oldRow: Row | null, newRow: Row | null) => Promise<void>;
 
+/**
+ * Sees row changes of the tables it asks for (live queries, see watch/feed.ts). Unlike a row
+ * listener it is asked per table first, so tables nobody follows cost one check per row write.
+ */
+export interface ChangeTap {
+  /** Whether changes of this table are wanted (a promise only when that has to be looked up) */
+  wants(table: string): boolean | Promise<boolean>;
+  /** A row of the table changed inside the running transaction: (null, row) insert, (old, new) update, (old, null) delete */
+  record(table: string, oldRow: Row | null, newRow: Row | null): void;
+}
+
 /** Tables Antopus keeps for itself (search indexes, file storage, collections, keys): not for ALTER TABLE or views */
 const INTERNAL_PREFIXES = ['_search_', '_storage_', '_antopus_', '_doc_'];
 const isInternalName = (name: string) => INTERNAL_PREFIXES.some(p => name.startsWith(p));
@@ -187,6 +198,7 @@ export class QueryExecutor {
   private rls: RLSEngine;
   private listeners = new Map<string, Set<RowListener>>();
   private engine: QueryEngine;
+  private tap: ChangeTap | null = null;
 
   /**
    * @param ready resolves once the database (including anything listening for row changes)
@@ -227,10 +239,23 @@ export class QueryExecutor {
     return () => set.delete(listener);
   }
 
+  /** @internal Follow row changes of chosen tables (see ChangeTap) */
+  setChangeTap(tap: ChangeTap | null): void {
+    this.tap = tap;
+  }
+
   private async notify(table: TableSchema, oldRow: Row | null, newRow: Row | null): Promise<void> {
     const set = this.listeners.get(table.name);
-    if (!set || set.size === 0) return;
+    const tap = this.tap;
+    let tapped = false;
+    if (tap) {
+      const wanted = tap.wants(table.name);
+      tapped = wanted instanceof Promise ? await wanted : wanted;
+    }
+    if ((!set || set.size === 0) && !tapped) return;
     const full = (row: Row | null) => (row ? Object.fromEntries(table.columns.map(c => [c.name, row[c.name] ?? null])) : null);
+    if (tapped) tap!.record(table.name, full(oldRow), full(newRow));
+    if (!set) return;
     for (const listener of set) await listener(full(oldRow), full(newRow));
   }
 
