@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import { Catalog, TableIndex, TableSchema } from './catalog.js';
 import { DEFAULT_SQL_LIMITS, PlanRow, QueryEngine, SqlLimits, truth } from './query.js';
 import { RecordCodec, Value } from '../storage/record.js';

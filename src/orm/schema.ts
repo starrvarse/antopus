@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 /**
  * Schema builders for the ORM. A schema is plain TypeScript, so every query and result is fully
  * typed with no code generation:

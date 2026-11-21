@@ -7,8 +7,9 @@
  * release) is told apart from the real one.
  *
  * This file holds both halves: createReleaseSignature (run by the release build) and
- * verifyRelease (run by the CLI). Until a release key is set up, RELEASE_PUBLIC_KEYS is empty
- * and builds carry no SIGNATURE.json: verify then says the build is not signed.
+ * verifyRelease (run by the CLI). scripts/sign-release.mjs runs createReleaseSignature as the
+ * last step of `npm run build` when the release key is on the machine; a build made without it
+ * (anyone building from source) carries no SIGNATURE.json, and verify says it is not signed.
  *
  * The signed bytes are a canonical text (see signedText): a fixed order of fields, and the
  * files sorted by path, one "<sha256>  <path>" line each, so the signature does not depend on
@@ -24,11 +25,14 @@ export const SIGNATURE_FORMAT = 'antopus-release-signature';
 export const SIGNATURE_FORMAT_VERSION = 1;
 
 /**
- * Public keys (PEM, Ed25519, SPKI) that may sign releases. Empty until the release key exists;
- * a key is never removed from here once a release was signed with it (old releases must keep
- * verifying), and a new key is added next to it.
+ * Public keys (PEM, Ed25519, SPKI) that may sign releases. A key is never removed from here once
+ * a release was signed with it (old releases must keep verifying); a new key is added next to it.
+ * The private half is kept off the repository, on the release machine only.
  */
-export const RELEASE_PUBLIC_KEYS: readonly string[] = [];
+export const RELEASE_PUBLIC_KEYS: readonly string[] = [
+  // Release key 1 (0.3.0 onwards)
+  '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAffp2GTCEHh8rfEg8oN/fI2pin9+dlNX5/xmMhwy5Dqc=\n-----END PUBLIC KEY-----\n',
+];
 
 /** Bounds, so a hostile signature file or folder cannot make verify run long or fill memory */
 const MAX_SIGNATURE_BYTES = 4 * 1024 * 1024;

@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import { BufferPoolManager } from './buffer_pool.js';
 import { Page } from './page.js';
 import { PAGE_HEADER_SIZE, PAGE_SIZE, PageType } from './constants.js';

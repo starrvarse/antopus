@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { PAGE_SIZE } from './constants.js';

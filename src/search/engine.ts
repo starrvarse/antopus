@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import * as crypto from 'node:crypto';
 import { Catalog, TableSchema } from '../engine/catalog.js';
 import { QueryExecutor } from '../engine/executor.js';

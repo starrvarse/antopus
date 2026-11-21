@@ -1,7 +1,7 @@
 {
   "name": "@bigsur/antopus",
-  "version": "0.2.7",
-  "description": "Zero-dependency embedded database in pure TypeScript: SQL, documents, typed ORM, transactions, full-text/vector/geo search, blob storage, RLS and a Studio UI.",
+  "version": "0.3.0",
+  "description": "Zero-dependency embedded database in pure TypeScript: a typed client from schema strings, SQL with joins and CTEs, encryption, a property graph, full-text/vector/hybrid search, AI tools and MCP, live queries, key-value, blob storage, row-level security and a Studio.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/starrvarse/antopus.git"
@@ -13,7 +13,8 @@
   "type": "module",
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
   "engines": {
     "node": ">=20.15"
@@ -81,7 +82,7 @@
     "antopus": "./dist/cli.js"
   },
   "scripts": {
-    "build": "tsup && node scripts/build-cjs.mjs",
+    "build": "tsup && node scripts/build-cjs.mjs && tsx scripts/sign-release.mjs",
     "dev": "tsup --watch",
     "test": "tsx --test --test-reporter=spec \"src/**/*.test.ts\" \"test/**/*.test.ts\"",
     "test:security": "tsx --test --test-reporter=spec \"test/**/*.test.ts\"",
@@ -104,7 +105,11 @@
     "orm",
     "full-text-search",
     "vector-search",
-    "transactions"
+    "transactions",
+    "encryption",
+    "graph",
+    "mcp",
+    "ai"
   ],
   "author": "BigSur Corp. (Arif Hussain)",
   "license": "SEE LICENSE IN LICENSE",

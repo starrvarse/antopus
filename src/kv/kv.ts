@@ -258,6 +258,11 @@ export class KeyValue {
       }
       const next = current + by;
       if (!Number.isFinite(next)) throw new RangeError(`kv.incr: "${key}" would no longer be a finite number`);
+      // A counter of whole numbers past 2^53 - 1 cannot count exactly any more (2^53 + 1 is
+      // 2^53): refuse instead of losing increments without a word
+      if (Number.isInteger(current) && Number.isInteger(by) && !Number.isSafeInteger(next)) {
+        throw new RangeError(`kv.incr: "${key}" would pass ${Number.MAX_SAFE_INTEGER} (Number.MAX_SAFE_INTEGER), where whole numbers are no longer exact`);
+      }
       await this.write(k, 'j', encoder.encode(JSON.stringify(next)), exp);
       return next;
     });

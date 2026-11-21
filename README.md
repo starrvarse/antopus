@@ -3,7 +3,7 @@
 <img src="assets/logo.svg" alt="Antopus: the embedded database for TypeScript" width="720">
 
 <p>
-  <b>SQL, a typed ORM, documents, search, vectors, files and row-level security.</b><br>
+  <b>A typed client from schema strings, SQL, encryption, a property graph, AI search and a Studio.</b><br>
   One embedded engine, one file, zero dependencies. Pure TypeScript.
 </p>
 
@@ -13,105 +13,76 @@
   <img src="https://img.shields.io/badge/dependencies-0-16A34A?style=flat-square" alt="zero dependencies">
   <img src="https://img.shields.io/badge/types-included-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript types included">
   <img src="https://img.shields.io/node/v/@bigsur/antopus?style=flat-square&color=339933&logo=node.js&logoColor=white" alt="node version">
-  <img src="https://img.shields.io/badge/license-BigSur%20Corp.-64748B?style=flat-square" alt="Antopus Software License">
-  <a href="https://badge.socket.dev/npm/package/@bigsur/antopus/0.2.7"><img src="https://badge.socket.dev/npm/package/@bigsur/antopus/0.2.7" alt="Socket badge"></a>
+  <img src="https://img.shields.io/badge/license-source--available-64748B?style=flat-square" alt="Source-available license">
+  <a href="https://badge.socket.dev/npm/package/@bigsur/antopus/0.3.0"><img src="https://badge.socket.dev/npm/package/@bigsur/antopus/0.3.0" alt="Socket badge"></a>
 </p>
 
 <p>
-  <a href="#quickstart">Quickstart</a> ·
+  <a href="#quick-start">Quick start</a> ·
   <a href="#the-simple-api">Simple API</a> ·
-  <a href="#typed-orm-the-builder-api">Builder ORM</a> ·
   <a href="#sql">SQL</a> ·
-  <a href="#transactions--durability">Transactions</a> ·
-  <a href="#documents">Documents</a> ·
-  <a href="#search">Search</a> ·
-  <a href="#row-level-security">RLS</a> ·
-  <a href="#object-storage">Storage</a> ·
+  <a href="#encryption">Encryption</a> ·
+  <a href="#graph">Graph</a> ·
+  <a href="#ai">AI</a> ·
+  <a href="#live-queries">Live queries</a> ·
+  <a href="#key-value-store">Key-value</a> ·
+  <a href="#backup-restore-and-check">Backup</a> ·
   <a href="#studio">Studio</a> ·
+  <a href="#command-line">CLI</a> ·
+  <a href="#limits">Limits</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#security--penetration-testing">Security</a>
+  <a href="#security">Security</a> ·
+  <a href="#license">License</a>
 </p>
 
 </div>
 
+Antopus is an in-process, ACID database engine in the spirit of SQLite, written from scratch in
+TypeScript. It has 4 KB slotted pages, an LRU buffer pool, on-disk B+ trees and transactions over a
+checksummed write-ahead log. On top of that engine sit:
+
+- a typed client built from schema strings
+- SQL
+- encryption of the whole file or of single fields
+- a property graph
+- search: words, vectors and both together
+- AI tools and an MCP server
+- live queries, a key-value store and blob storage
+- row-level security
+
+All of it is stored in **one file**. There is no `node-gyp`, no native binary and no server to run.
+
 ---
 
-Antopus is an in-process, ACID database engine in the spirit of SQLite, written from scratch in TypeScript: 4KB slotted pages, an LRU buffer pool, on-disk B+ trees, and transactions over a checksummed write-ahead log. On top of that engine sit a SQL layer, a Prisma-style ORM, a MongoDB-style document API, Elasticsearch-style search, blob storage and row-level security, all stored in **one file**.
+## Quick start
 
-No `node-gyp`. No native binaries. No server to run. `npm install` and go.
+```bash
+npm install @bigsur/antopus
+```
 
-## Features
+```typescript
+import { antopus } from '@bigsur/antopus';
 
-<table>
-  <tr>
-    <td width="33%" valign="top">
-      <img src="assets/icons/sql.svg" width="34" height="34" alt=""><br>
-      <b>SQL engine</b><br>
-      <sub>Tables, indexes, constraints, aggregates, <code>GROUP BY</code>, functions, JSON paths, parameter binding.</sub>
-    </td>
-    <td width="33%" valign="top">
-      <img src="assets/icons/orm.svg" width="34" height="34" alt=""><br>
-      <b>Typed ORM, no codegen</b><br>
-      <sub>A Prisma-style client from a plain TypeScript schema. The database follows the schema automatically.</sub>
-    </td>
-    <td width="33%" valign="top">
-      <img src="assets/icons/transactions.svg" width="34" height="34" alt=""><br>
-      <b>Real transactions</b><br>
-      <sub>All-or-nothing writes through a write-ahead log, crash recovery, <code>BEGIN / COMMIT / ROLLBACK</code>.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td valign="top">
-      <img src="assets/icons/documents.svg" width="34" height="34" alt=""><br>
-      <b>Document store</b><br>
-      <sub>Schemaless JSON collections with MongoDB-style operators on the same ACID engine.</sub>
-    </td>
-    <td valign="top">
-      <img src="assets/icons/search.svg" width="34" height="34" alt=""><br>
-      <b>Full-text search</b><br>
-      <sub>Elasticsearch query DSL, BM25, analyzers, highlighting, aggregations, autocomplete.</sub>
-    </td>
-    <td valign="top">
-      <img src="assets/icons/vector.svg" width="34" height="34" alt=""><br>
-      <b>Vectors &amp; geo</b><br>
-      <sub>Exact kNN, hybrid ranking (RRF), geo distance and bounding boxes, custom scoring.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td valign="top">
-      <img src="assets/icons/storage.svg" width="34" height="34" alt=""><br>
-      <b>Object storage</b><br>
-      <sub>Buckets of files of any size, streaming, byte ranges, MD5 checks, and a mountable HTTP API.</sub>
-    </td>
-    <td valign="top">
-      <img src="assets/icons/security.svg" width="34" height="34" alt=""><br>
-      <b>Row-level security</b><br>
-      <sub>Multi-tenant policies enforced by the query engine, for tables and files alike.</sub>
-    </td>
-    <td valign="top">
-      <img src="assets/icons/studio.svg" width="34" height="34" alt=""><br>
-      <b>Studio</b><br>
-      <sub>A built-in web console: browse and edit rows, run SQL, try search queries, manage files.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td valign="top">
-      <img src="assets/icons/processes.svg" width="34" height="34" alt=""><br>
-      <b>Multi-process safe</b><br>
-      <sub>Several processes can share one file. Writers take turns, and readers see each other's commits.</sub>
-    </td>
-    <td valign="top">
-      <img src="assets/icons/zero.svg" width="34" height="34" alt=""><br>
-      <b>Zero dependencies</b><br>
-      <sub>Pure TypeScript on Node built-ins. Nothing to compile, nothing to download at install time.</sub>
-    </td>
-    <td valign="top">
-      <img src="assets/icons/speed.svg" width="34" height="34" alt=""><br>
-      <b>Fast</b><br>
-      <sub>~120k point lookups/sec on a file-backed database, with every write durable. <a href="#benchmarks">Numbers →</a></sub>
-    </td>
-  </tr>
-</table>
+const db = antopus('./shop.arifdb', {                    // or ':memory:'; no await needed
+  User: { email: 'string unique email', name: 'string?', posts: 'Post[]' },
+  Post: { title: 'string search', views: 'int = 0', author: 'User', tags: 'Tag[]' },
+  Tag:  { label: 'string unique', posts: 'Post[]' },
+});
+
+await db.user.add({ email: 'ada@x.io', name: 'Ada', posts: [{ title: 'Hello world', tags: ['intro'] }] });
+
+const posts = await db.post.where({ author: { email: 'ada@x.io' } }).with('author', 'tags').sort('-views');
+console.log(posts[0].author.name, posts[0].tags.map(t => t.label));   // Ada [ 'intro' ]
+console.log(await db.post.search('hello'));                            // ranked, each with _score
+await db.close();
+```
+
+The schema strings drive both the types and the file. `posts[0].author.name` is typed from them.
+When the database opens, it makes or adds the tables, columns, indexes, link tables and search indexes
+(it never drops anything). Every model gets `id`, `createdAt` and `updatedAt`. To look inside the file,
+run `npx antopus ./shop.arifdb`, which opens it in the [Studio](#studio).
+
+---
 
 ## Install
 
@@ -135,7 +106,109 @@ them, so `instanceof` works across them). The Studio, the AI engine, its tools, 
 MCP server are separate files that are loaded only when first used: importing the package does
 not load them.
 
-## Quickstart
+---
+
+## Features
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <img src="assets/icons/orm.svg" width="34" height="34" alt=""><br>
+      <b>Typed client from strings</b><br>
+      <sub><code>antopus(path, schema)</code> with <code>'string unique'</code>, <code>'Post[]'</code>, <code>'admin | member'</code>. Full type inference, relations, soft delete, history. No codegen.</sub>
+    </td>
+    <td width="33%" valign="top">
+      <img src="assets/icons/sql.svg" width="34" height="34" alt=""><br>
+      <b>SQL</b><br>
+      <sub>Joins, <code>WITH RECURSIVE</code>, subqueries, <code>UNION</code>, <code>CASE</code>, <code>ON CONFLICT</code>, <code>RETURNING</code>, views, <code>EXPLAIN</code>, prepared statements.</sub>
+    </td>
+    <td width="33%" valign="top">
+      <img src="assets/icons/security.svg" width="34" height="34" alt=""><br>
+      <b>Encryption</b><br>
+      <sub>AES-256-GCM on every page and log record. Tampered pages are refused. Encrypted fields with exact-match lookup, and password fields.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <img src="assets/icons/documents.svg" width="34" height="34" alt=""><br>
+      <b>Property graph</b><br>
+      <sub>Push any JSON and get linked records. Find by property and relationship at any depth, neighbours, shortest path, aggregates.</sub>
+    </td>
+    <td valign="top">
+      <img src="assets/icons/vector.svg" width="34" height="34" alt=""><br>
+      <b>AI search, ask, MCP</b><br>
+      <sub>Automatic embeddings (offline by default, or Ollama, OpenAI, Gemini ...), hybrid search, HNSW, <code>db.ask</code> with DeepSeek and others, an MCP server.</sub>
+    </td>
+    <td valign="top">
+      <img src="assets/icons/search.svg" width="34" height="34" alt=""><br>
+      <b>Full-text search</b><br>
+      <sub>Elasticsearch query DSL, BM25, analyzers, highlighting, aggregations, autocomplete, geo.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <img src="assets/icons/speed.svg" width="34" height="34" alt=""><br>
+      <b>Everyday tools</b><br>
+      <sub>Live queries across processes, a key-value store with expiry, expiring rows, online backup, <code>db.check()</code>.</sub>
+    </td>
+    <td valign="top">
+      <img src="assets/icons/transactions.svg" width="34" height="34" alt=""><br>
+      <b>Real transactions</b><br>
+      <sub>All-or-nothing writes through a write-ahead log, crash recovery, group commit, <code>BEGIN / COMMIT / ROLLBACK</code>.</sub>
+    </td>
+    <td valign="top">
+      <img src="assets/icons/processes.svg" width="34" height="34" alt=""><br>
+      <b>Multi-process safe</b><br>
+      <sub>Several processes share one file. Writers take turns, and readers see each other's commits.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <img src="assets/icons/security.svg" width="34" height="34" alt=""><br>
+      <b>Row-level security</b><br>
+      <sub>Policies run inside the engine for tables, joins, views, graph labels, files and AI tools.</sub>
+    </td>
+    <td valign="top">
+      <img src="assets/icons/storage.svg" width="34" height="34" alt=""><br>
+      <b>Documents &amp; files</b><br>
+      <sub>JSON collections with MongoDB-style operators, and buckets of files with streaming and SHA-256 checks.</sub>
+    </td>
+    <td valign="top">
+      <img src="assets/icons/studio.svg" width="34" height="34" alt=""><br>
+      <b>Studio</b><br>
+      <sub>A local web console with an overview, rows, SQL with EXPLAIN, the graph, semantic search, key-value and files.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <img src="assets/icons/zero.svg" width="34" height="34" alt=""><br>
+      <b>Zero dependencies</b><br>
+      <sub>Pure TypeScript on Node built-ins. Nothing to compile and nothing downloaded at install time.</sub>
+    </td>
+    <td valign="top">
+      <img src="assets/icons/security.svg" width="34" height="34" alt=""><br>
+      <b>Signed releases</b><br>
+      <sub><code>npx antopus verify</code> checks the installed files against the release's Ed25519 signature.</sub>
+    </td>
+    <td valign="top">
+      <img src="assets/icons/speed.svg" width="34" height="34" alt=""><br>
+      <b>Measured</b><br>
+      <sub>738 tests, three pen-test rounds, and benchmarks against Prisma and Drizzle, slow spots included. <a href="#benchmarks">Numbers →</a></sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## The simple API
+
+`antopus(path?, schema?, options?)` returns the database object at once. The first call waits until
+the file is open and matches the schema. A mistake in the schema (or a wrong key) is reported by
+that call and by `db.ready`, a promise that rejects with it; it never crashes the process when
+nobody is waiting. `options` are those of `new Antopus()` (encryption, `fieldKey`, `synchronous` ...).
+Without a schema the object still offers SQL, storage and search.
+
+### A fuller example
 
 ```typescript
 import { antopus } from '@bigsur/antopus';
@@ -164,54 +237,6 @@ await db.post.set(posts[0].id, { published: true, views: { increment: 1 } });
 await db.user.verify('ada@x.io', 'correct horse');                     // true
 await db.post.search('"first post"');                                  // ranked, with _score
 ```
-
-The database follows the schema: tables, columns, indexes, link tables and search indexes are made
-or added when it opens (nothing is ever dropped). Every model gets `id`, `createdAt` and `updatedAt`.
-Want to look inside? Run `npx antopus ./shop.arifdb` to open it in [Studio](#studio).
-
-### Plain SQL
-
-```typescript
-import { Antopus } from '@bigsur/antopus';
-
-const db = new Antopus('./app.arifdb'); // or ':memory:'
-
-await db.exec(`
-  CREATE TABLE IF NOT EXISTS clients (
-    id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    name  TEXT NOT NULL,
-    email TEXT UNIQUE,
-    plan  TEXT
-  );
-`);
-
-await db.run('INSERT INTO clients (name, email, plan) VALUES (?, ?, ?), (?, ?, ?);', [
-  'Acme Corp', 'ops@acme.io', 'pro',
-  'Beta LLC',  'hi@beta.io',  'free',
-]);
-
-const { rows } = await db.query(
-  "SELECT plan, COUNT(*) AS clients FROM clients WHERE LOWER(name) LIKE ? GROUP BY plan;",
-  ['%acme%']
-);
-// → [{ plan: 'pro', clients: 1 }]
-
-await db.close();
-```
-
-The simple API has SQL too: `` db.sql`SELECT * FROM Post WHERE views > ${n}` `` (every `${value}`
-is bound as a parameter, never pasted into the SQL; an array becomes a list for `IN (...)`),
-`db.query(sql, params)` and `db.exec(sql)`.
-
----
-
-## The simple API
-
-`antopus(path?, schema?, options?)` returns the database object at once. The first call waits until
-the file is open and matches the schema. A mistake in the schema (or a wrong key) is reported by
-that call and by `db.ready`, a promise that rejects with it; it never crashes the process when
-nobody is waiting. `options` are those of `new Antopus()` (encryption, `fieldKey`, `synchronous` ...).
-Without a schema the object still offers SQL, storage and search.
 
 ### Schema strings
 
@@ -368,85 +393,43 @@ Errors are `OrmError`s with a `code` (`NOT_FOUND`, `UNIQUE`, `VALIDATION`, `FORE
 
 ---
 
-## Typed ORM: the builder API
+## SQL
 
-The builder API is the same engine with a Prisma-style surface: the schema is written with `t.*`
-builders and queries take `where` / `include` / `orderBy` objects. Both APIs can be used on one
-database.
-
-The schema is plain TypeScript, so every query and result is fully typed. When the app starts, the database is brought in line with the schema: tables, new columns (existing rows get the defaults), indexes, many-to-many link tables, storage buckets for file fields and search indexes. **Nothing is ever dropped**, so removing a field keeps its data.
+### Plain SQL with `new Antopus()`
 
 ```typescript
-import { Antopus, t } from '@bigsur/antopus';
+import { Antopus } from '@bigsur/antopus';
 
-const db = new Antopus('./app.arifdb');
-const orm = db.orm({
-  User: {
-    id: t.id(),                                   // or t.uuid()
-    email: t.string().unique(),
-    name: t.string().optional(),
-    role: t.enum(['admin', 'member']).default('member'),
-    createdAt: t.date().default('now'),
-    avatar: t.file('avatars').optional(),         // stored in blob storage
-    posts: t.hasMany('Post'),
-  },
-  Post: {
-    id: t.id(),
-    title: t.string().search(),                   // full-text searchable
-    body: t.text().search(),
-    published: t.boolean().default(false),
-    meta: t.json<{ views: number }>().optional(),
-    updatedAt: t.date().updatedAt(),
-    author: t.belongsTo('User', { onDelete: 'cascade' }),   // adds authorId
-    tags: t.manyToMany('Tag'),
-  },
-  Tag: { id: t.id(), label: t.string().unique(), posts: t.manyToMany('Post') },
-});
+const db = new Antopus('./app.arifdb'); // or ':memory:'
 
-const ada = await orm.user.create({
-  data: {
-    email: 'ada@x.io',
-    name: 'Ada',
-    posts: { create: [{ title: 'Hello', body: 'First post', tags: { connectOrCreate: { where: { label: 'intro' }, create: { label: 'intro' } } } }] },
-  },
-});
+await db.exec(`
+  CREATE TABLE IF NOT EXISTS clients (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    name  TEXT NOT NULL,
+    email TEXT UNIQUE,
+    plan  TEXT
+  );
+`);
 
-const posts = await orm.post.findMany({
-  where: { published: false, author: { email: { endsWith: '@x.io' } }, tags: { some: { label: 'intro' } } },
-  include: { author: true, tags: true },
-  orderBy: { updatedAt: 'desc' },
-  take: 20,
-});
-posts[0].author.email; // string, typed
+await db.run('INSERT INTO clients (name, email, plan) VALUES (?, ?, ?), (?, ?, ?);', [
+  'Acme Corp', 'ops@acme.io', 'pro',
+  'Beta LLC',  'hi@beta.io',  'free',
+]);
 
-await orm.post.update({ where: { id: posts[0].id }, data: { published: true, tags: { set: [] } } });
-await orm.post.search('"first post"', { include: { author: true } });     // ranked, with _score
-await orm.user.groupBy({ by: ['role'], _count: { _all: true } });
-await orm.$transaction(async tx => { /* every query in here commits together */ });
-const scoped = orm.$as({ userId: ada.id });                                // row-level security
+const { rows } = await db.query(
+  "SELECT plan, COUNT(*) AS clients FROM clients WHERE LOWER(name) LIKE ? GROUP BY plan;",
+  ['%acme%']
+);
+// → [{ plan: 'pro', clients: 1 }]
+
+await db.close();
 ```
 
-<details>
-<summary><b>ORM reference</b>: fields, relations, queries, filters</summary>
+The simple API has SQL too: `` db.sql`SELECT * FROM Post WHERE views > ${n}` `` (every `${value}`
+is bound as a parameter, never pasted into the SQL; an array becomes a list for `IN (...)`),
+`db.query(sql, params)` and `db.exec(sql)`.
 
-<br>
-
-| | |
-| :--- | :--- |
-| **Fields** | `t.id`, `t.uuid`, `t.string`, `t.text`, `t.int`, `t.float`, `t.boolean`, `t.date`, `t.json<T>`, `t.enum([...])`, `t.bytes`, `t.file(bucket)`; `.optional()`, `.default(value \| fn \| 'now')`, `.unique()`, `.index()`, `.search()`, `.updatedAt()` |
-| **Relations** | `t.belongsTo` (foreign key `<name>Id`, `onDelete: 'cascade' \| 'setNull' \| 'restrict'`), `t.hasMany`, `t.hasOne`, `t.manyToMany`; use `{ by: 'field' }` when two relations point at the same model |
-| **Queries** | `create`, `createMany`, `findUnique(OrThrow)`, `findFirst(OrThrow)`, `findMany`, `update`, `updateMany`, `upsert`, `delete`, `deleteMany`, `count`, `aggregate`, `groupBy`, `search` |
-| **Filters** | `equals`, `not`, `in`, `notIn`, `lt`/`lte`/`gt`/`gte`, `contains`/`startsWith`/`endsWith` (`mode: 'insensitive'`), `has`; `AND`/`OR`/`NOT`; relations `some`/`every`/`none`/`is`/`isNot` |
-| **Results** | `select` / `include` (nested, with `where`, `orderBy`, `take`, `skip` on lists), `_count`, `orderBy`, `take` / `skip` / `cursor`, `distinct` |
-| **Writes** | nested `create`, `connect`, `connectOrCreate`, `disconnect`, `set`, `delete`; numbers `increment` / `decrement` / `multiply` / `divide` |
-
-Every write is one transaction, including nested writes, cascades, files and search updates. Errors are `OrmError`s with a `code`: `NOT_FOUND`, `UNIQUE`, `VALIDATION`, `FOREIGN_KEY`, `RESTRICT`, `SCHEMA`. File fields return `{ bucket, key, size, contentType, etag }`; read the content with `orm.$download(ref)`.
-
-</details>
-
----
-
-## SQL
+### More SQL
 
 ```typescript
 await db.exec(`
@@ -470,7 +453,7 @@ await db.run('UPDATE users SET id = 100 WHERE id = 1;');   // primary keys can c
 ```
 
 Strings take a quote doubled, as in standard SQL (`'it''s'`), or escaped with a backslash
-(`'it\'s'`). Comments are `-- to the end of the line` and `/* ... */`. `db.exec()` runs a script
+(`'it\'s'`). A string without its closing quote is an error. Comments are `-- to the end of the line` and `/* ... */`. `db.exec()` runs a script
 of several statements, split at the `;` that end them: a `;` inside a string, a quoted name or a
 comment does not split anything.
 
@@ -541,42 +524,6 @@ await Antopus.compact('./mydata.arifdb'); // → { before, after } in bytes
 
 ---
 
-## Transactions & durability
-
-Every write is all-or-nothing. A statement, its index updates, the search indexes that follow the table and any file chunks are committed together. Group several writes with `db.transaction()` (everything inside joins automatically, including the ORM, collections and storage) or with SQL:
-
-```typescript
-await db.transaction(async () => {
-  await db.run('UPDATE accounts SET balance = balance - ? WHERE id = ?', [10, 1]);
-  await db.run('UPDATE accounts SET balance = balance + ? WHERE id = ?', [10, 2]);
-}); // throws → nothing was saved
-
-await db.exec('BEGIN; INSERT INTO t (id) VALUES (1); COMMIT;');
-```
-
-Commits go to a write-ahead log (`<file>.wal`) first and are copied into the database file in the background. A crash or killed process never leaves half a change behind, and the next open replays committed work.
-
-| `synchronous` | Survives | Cost |
-| :--- | :--- | :--- |
-| `'normal'` (default) | the app crashing or being killed | fast |
-| `'full'` | power loss | slower writes |
-| `'off'` | nothing guaranteed | fastest, for rebuildable data |
-
-### Several processes, one file
-
-A web server, a worker and Studio can all open the same database at once:
-
-- **Writers take turns** through a lock file (`<file>.lock`). A lock left by a crashed process is detected and cleared. `busyTimeout` (default `5000` ms) sets how long a write waits before failing.
-- **Readers stay current.** Before each statement, a connection picks up what other processes committed, including new tables. The check is a single 8-byte read when nothing changed.
-- **Reads are consistent.** A query that overlaps another process's commit or checkpoint is re-run, so it never sees half a transaction.
-
-```typescript
-const db = new Antopus({ path: './app.arifdb', synchronous: 'normal', busyTimeout: 10_000 });
-await db.refresh(); // happens automatically before every statement; call it to update early
-```
-
----
-
 ## Encryption
 
 Two layers, independent of each other. Both use only `node:crypto` (AES-256-GCM, HKDF-SHA256, scrypt).
@@ -590,10 +537,12 @@ const db = new Antopus({ path: './app.arifdb', encryptionKey: process.env.DB_KEY
 `encryptionKey` is a 32-byte key (a `Uint8Array`, 64 hex characters, or the base64 of 32 bytes) or any other string, which is taken as a passphrase and stretched with scrypt. Every page of the file and of its log is encrypted and authenticated; table names, column names, rows, indexes, documents, stored files and search indexes are all inside. Opening without the key fails with `EncryptionError` code `KEY_REQUIRED`, with another key `WRONG_KEY`; a page that was changed, moved or copied in from another file gives `TAMPERED` instead of data.
 
 ```ts
-await Antopus.encrypt('./old.arifdb', key);   // convert an existing file (close it first)
-await Antopus.decrypt('./app.arifdb', key);   // and back
-await db.rekey(newKey);                        // change the key: instant, whatever the size
-await Antopus.compact('./app.arifdb', { encryptionKey: key });
+await Antopus.encrypt('./old.arifdb', key);                      // convert an existing file (close it first)
+await Antopus.compact('./old.arifdb', { encryptionKey: key });   // compact keeps it encrypted
+const db = new Antopus({ path: './old.arifdb', encryptionKey: key });
+await db.rekey(newKey);                                           // change the key: instant, whatever the size
+await db.close();
+await Antopus.decrypt('./old.arifdb', newKey);                   // and back to a plain file
 ```
 
 `encryption: true` without a key makes a random key and keeps it in `<data folder>/keys/<id>.key`, readable by your user only. That protects a database file that is copied, backed up or leaked on its own. It does **not** protect against someone who can read your files on the same machine. Back the key file up: without it nobody can open the database.
@@ -623,158 +572,6 @@ await orm.user.verifyPassword({ email: 'ada@x.io' }, 'correct horse');   // true
 Encrypted fields come back as plain values through the ORM and are ciphertext everywhere else (SQL, the file, backups). They cannot be searched, indexed or sorted; with `lookup` they can be filtered by exact match, at the price that equal values are recognisable as equal to someone reading the database. Password fields are write-only: never returned, never filterable.
 
 Without `fieldKey`, the field key is derived from the database's encryption key (one secret for both layers; a warning says so once), or for an unencrypted database kept in an automatic key file. The functions are also exported for direct use: `encryptValue`, `decryptValue`, `blindIndex`, `hashPassword`, `verifyPassword`.
-
-## Documents
-
-Schemaless JSON documents with MongoDB-style operators, on the same ACID engine:
-
-```typescript
-const orders = db.collection('orders');
-
-const order = await orders.insert({ customer: 'Alice', total: 149.99, shipping: { city: 'Tokyo', status: 'shipped' } });
-const found = await orders.findById(order._id);          // O(log n)
-const big = await orders.find({ 'shipping.status': 'shipped', total: { $gt: 100 } });   // $gt $lt $in $ne …
-
-// Documents that expire: hidden once their time is up, deleted by the background sweep
-const cache = db.collection('cache', { ttl: 'expiresAt' });
-await cache.insert({ key: 'rates', value: [1, 2], expiresAt: Date.now() + 60_000 });  // ms, a Date, or date text
-```
-
----
-
-## Live queries
-
-Get every committed change of a table, or of the records a filter matches:
-
-```typescript
-const stop = db.post.watch({ published: true }, ({ type, row, old }) => {
-  // type: 'add' | 'set' | 'remove'; row: the record (as it was, for remove); old: before a 'set'
-});
-db.watch('orders', e => console.log(e.type, e.row));   // a table, raw rows
-stop();                                                // the function watch() returns stops it
-```
-
-- **After the commit only.** A callback runs once the change is committed and on disk, never for
-  work that is rolled back, and never inside the transaction or the write lock: a slow or failing
-  callback cannot hold up or break a writer. Events of one watcher arrive in commit order. What a
-  callback throws (or rejects with) goes to `onError`, or else becomes a process warning.
-- **Other processes too.** Changes committed by other processes arrive by polling every `pollMs`
-  (default 250 ms). The timer never keeps the process alive and stops when the last watcher
-  leaves. A process that watches a table says so in `_antopus_watchers`; only then do writers in
-  other processes also note their changes of that table in `_antopus_changes` (in the same
-  transaction; kept a few minutes). In a single process, watching costs no I/O.
-- **What "matches" means.** With a filter (or row-level security through `db.as(ctx)`), a record
-  that comes into view is an `add`, one that changes and stays in view a `set`, and one that leaves
-  it (removed, soft-deleted, expired, or changed to no longer match) a `remove`. A context never
-  sees rows it may not read, not even as `old`. Model watchers get records shaped like `find()`
-  returns them (decrypted fields, no passwords); `db.watch(table)` gets the stored columns.
-
-```typescript
-db.as({ tenant: 7 }).watch('invoices', e => notify(e), { pollMs: 100, onError: err => log(err) });
-```
-
----
-
-## Key-value store
-
-A key-value store in the same file, with the same transactions:
-
-```typescript
-await db.kv.set('config', { theme: 'dark' });
-await db.kv.set('session:abc', { user: 1 }, { ttl: 30 * 60_000 });   // expires in 30 minutes
-await db.kv.get('config');            // { theme: 'dark' }; undefined when missing or expired
-await db.kv.has('session:abc');
-await db.kv.incr('visits');           // 1, 2, 3 ...; atomic, even across processes
-await db.kv.del('config');
-await db.kv.keys('session:');         // keys with that prefix (not expired), in order
-
-const sessions = db.kv.ns('sessions');   // a namespace: its own keys
-await sessions.set('abc', { user: 1 });
-await sessions.clear();                  // only this namespace
-```
-
-- Values are anything JSON can hold (they come back as `JSON.parse(JSON.stringify(value))` would
-  give them) or a `Uint8Array`. Up to 16 MiB per value; keys up to 512 bytes (UTF-8).
-- A key whose `ttl` (ms) has passed reads as missing at once; the background sweep removes it.
-  `set` without `ttl` stores a key that never expires; `incr` keeps the expiry the key has.
-- Every call is a transaction, or joins the one you are in (`db.transaction`, `$tx`).
-- Row-level security does not apply to the key-value store: `db.as(ctx).kv` is the same store.
-  Keep per-user data apart with namespaces, and check access in your code.
-- Stored in the tables `_antopus_kv` and `_antopus_kv_ttl` (keys by expiry time).
-
----
-
-## Expiry (TTL)
-
-Three things expire: `$ttl` models of the simple API, collections opened with `{ ttl: field }`,
-and key-value entries set with a `ttl`. Expired rows are hidden from every read **at once**; a
-background sweep deletes them to free the space:
-
-- it runs every `sweepInterval` ms (option of `new Antopus()` / `antopus()`, default 60 000;
-  `0` turns it off) on a timer that never keeps the process alive;
-- it first checks, with a plain read, whether anything is due, and only then takes the write lock;
-- it deletes in small batches (100 rows per transaction) with a pause in between, so other
-  writers get their turn; the rows are looked up under the write lock, so processes sweeping the
-  same file never delete a row twice; a database locked by another process is left for the next
-  round;
-- `await db.sweepExpired()` runs it now and returns how many rows were deleted.
-
-It works the same on encrypted databases.
-
----
-
-## Backup, restore and check
-
-```typescript
-const b = await db.backup('./backups/shop-2026-11-21.arifdb');   // while the app keeps writing
-await Antopus.restore('./backups/shop-2026-11-21.arifdb', './shop.arifdb');   // the target must be closed
-const report = await db.check();   // { ok: true, problems: [], stats } when all is well
-```
-
-**`db.backup(file)`** copies the database into a file that is a complete database on its own,
-holding every transaction committed when the backup started. How it stays consistent without
-stopping the app: under the write lock, a checkpoint moves every committed change into the
-database file; then the lock is given back and the file is copied while writers go on. Between
-checkpoints, commits only append to the log (`<file>.wal`), so the copied bytes do not change;
-automatic checkpoints of this process wait until the copy is done, and if another process
-checkpoints meanwhile, the copy is made again (after three tries, under the write lock). The copy
-is written next to the target and renamed into place, so the target is never half written. The
-result says `{ file, bytes, encrypted, keyFile, method }`. An in-memory database backs up to a
-plain database file.
-
-**Encrypted databases** give encrypted backups: the same key opens them (a byte-for-byte copy
-keeps the file id and the wrapped data key). A database encrypted with an automatic key
-(`encryption: true`) needs its key file `<data folder>/keys/<id>.key` to open; the backup never
-contains it (that would defeat the encryption). `backup()` returns its path as `keyFile`: keep a
-copy of it apart from the backups. Restoring such a backup on a machine without the key file
-fails with `KEY_REQUIRED` unless you pass the copy: `Antopus.restore(backup, target, { keyFile })`
-checks that it opens the backup and installs it.
-
-**`Antopus.restore(backup, target)`** checks that the backup is an Antopus database, refuses a
-target that is open (in this process or another one), removes the target's old log (it belongs
-to the old file), and puts the backup in place with the same copy-and-rename.
-
-**`db.check()`** reads the whole database and changes nothing. It verifies the header (magic,
-format, identity stamp, flags, and for an encrypted file its key block), that every page can be
-read (encrypted: every page's authentication tag, also of unused pages), every B-tree (page
-types, cells inside their page, keys in order and inside their parent's range, child and leaf
-links, overflow chains, entry counts against the catalog), that no page is used twice (two trees,
-a tree and the free list, a loop), the free list, that rows decode and sit under their own primary
-key, and that indexes agree with rows (missing entries, entries for no row, unique entries
-pointing at the wrong row). Each problem has a `kind`, a `message` naming the page, table or index,
-and `page` / `table` / `index`. Pages that nothing uses (left by `DROP TABLE` until
-`Antopus.compact()`) are counted in `stats.unusedPages`, not reported. Writers may go on while it
-runs (a check that overlaps a commit is run again, the last time under the write lock).
-`Antopus.check(file, { encryptionKey? })` opens, checks and closes a file.
-
-### Closing
-
-`db.close()` checkpoints everything into the database file and removes the log. A database
-still open when the process has nothing left to do is closed the same way on `beforeExit`; that
-never keeps the process alive, runs once per database, and is skipped for databases already
-closed. (`process.exit()` and signals skip `beforeExit`: a write lock held at `process.exit()`
-is still released, one left by a killed process is detected as stale, and the next open recovers
-committed work from the log as usual.)
 
 ---
 
@@ -817,8 +614,9 @@ Records come back as `{ $id, $label, ...properties, $createdAt, $updatedAt }` (t
 await db.graph.get(ada.$id);                                   // the record, or null
 await db.graph.set(ada.$id, { role: 'Chief Engineer', born: undefined });   // undefined removes a property
 await db.graph.set(ada.$id, { name: 'Ada' }, { replace: true });            // keep only these properties
-await db.graph.remove(ada.company.$id);                        // the record and all its relationships
-await db.graph.remove(ada.$id, { cascade: true });             // ...and everything below it that nothing else points at
+const draft = await db.graph.push('Draft', { title: 'Plan', steps: [{ n: 1 }, { n: 2 }] });
+await db.graph.remove(draft.steps[0].$id);                     // the record and all its relationships
+await db.graph.remove(draft.$id, { cascade: true });           // ...and everything below it that nothing else points at
 // → { records, edges }: how many of each were removed
 ```
 
@@ -1003,7 +801,7 @@ Or let the app register itself while you develop: `antopus('./app.arifdb', schem
 
 The server speaks MCP (JSON-RPC 2.0, protocol `2025-06-18`; older clients get their version): `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list` and `resources/read` (the schema as `antopus://schema`). Over stdio, stdout carries protocol messages only. Safety: read-only unless `--write`; it refuses to start when `NODE_ENV=production` unless `--allow-production`; the HTTP transport needs a token of 16+ characters (compared in constant time), binds `127.0.0.1` unless `--host` says otherwise, refuses requests from foreign browser origins and caps bodies at 1 MiB. An encrypted database needs its key: set `ANTOPUS_KEY` in the client's environment (or `--key`); keys are never written to config files.
 
-### Limits
+### AI limits
 
 - `basic()` matches wording, not meaning. Use a real embedding model for meaning.
 - Vectors are compared by cosine similarity. Up to the threshold every vector is scanned; HNSW above it is approximate (`exact: true` to compare all).
@@ -1011,6 +809,196 @@ The server speaks MCP (JSON-RPC 2.0, protocol `2025-06-18`; older clients get th
 - Fields written by the builder API (`db.orm`) and through SQL get vectors through the pending path (shortly after the write), not in the same transaction.
 - When an embedding model changes, `reindex()` re-embeds everything, which costs a call per row with a hosted provider.
 - The MCP HTTP transport answers with JSON only (no server-sent events, no server-initiated messages).
+
+---
+
+## Live queries
+
+Get every committed change of a table, or of the records a filter matches:
+
+```typescript
+const stop = db.post.watch({ published: true }, ({ type, row, old }) => {
+  // type: 'add' | 'set' | 'remove'; row: the record (as it was, for remove); old: before a 'set'
+});
+db.watch('orders', e => console.log(e.type, e.row));   // a table, raw rows
+stop();                                                // the function watch() returns stops it
+```
+
+- **After the commit only.** A callback runs once the change is committed and on disk, never for
+  work that is rolled back, and never inside the transaction or the write lock: a slow or failing
+  callback cannot hold up or break a writer. Events of one watcher arrive in commit order. What a
+  callback throws (or rejects with) goes to `onError`, or else becomes a process warning.
+- **Other processes too.** Changes committed by other processes arrive by polling every `pollMs`
+  (default 250 ms). The timer never keeps the process alive and stops when the last watcher
+  leaves. A process that watches a table says so in `_antopus_watchers`; only then do writers in
+  other processes also note their changes of that table in `_antopus_changes` (in the same
+  transaction; kept a few minutes). In a single process, watching costs no I/O.
+- **What "matches" means.** With a filter (or row-level security through `db.as(ctx)`), a record
+  that comes into view is an `add`, one that changes and stays in view a `set`, and one that leaves
+  it (removed, soft-deleted, expired, or changed to no longer match) a `remove`. A context never
+  sees rows it may not read, not even as `old`. Model watchers get records shaped like `find()`
+  returns them (decrypted fields, no passwords); `db.watch(table)` gets the stored columns.
+
+```typescript
+db.as({ tenant: 7 }).watch('invoices', e => notify(e), { pollMs: 100, onError: err => log(err) });
+```
+
+---
+
+## Key-value store
+
+A key-value store in the same file, with the same transactions:
+
+```typescript
+await db.kv.set('config', { theme: 'dark' });
+await db.kv.set('session:abc', { user: 1 }, { ttl: 30 * 60_000 });   // expires in 30 minutes
+await db.kv.get('config');            // { theme: 'dark' }; undefined when missing or expired
+await db.kv.has('session:abc');
+await db.kv.incr('visits');           // 1, 2, 3 ...; atomic, even across processes
+await db.kv.del('config');
+await db.kv.keys('session:');         // keys with that prefix (not expired), in order
+
+const sessions = db.kv.ns('sessions');   // a namespace: its own keys
+await sessions.set('abc', { user: 1 });
+await sessions.clear();                  // only this namespace
+```
+
+- Values are anything JSON can hold (they come back as `JSON.parse(JSON.stringify(value))` would
+  give them) or a `Uint8Array`. Up to 16 MiB per value; keys up to 512 bytes (UTF-8).
+- A key whose `ttl` (ms) has passed reads as missing at once; the background sweep removes it.
+  `set` without `ttl` stores a key that never expires; `incr` keeps the expiry the key has.
+- Every call is a transaction, or joins the one you are in (`db.transaction`, `$tx`).
+- Row-level security does not apply to the key-value store: `db.as(ctx).kv` is the same store.
+  Keep per-user data apart with namespaces, and check access in your code.
+- Stored in the tables `_antopus_kv` and `_antopus_kv_ttl` (keys by expiry time).
+
+---
+
+## Expiry (TTL)
+
+Three things expire: `$ttl` models of the simple API, collections opened with `{ ttl: field }`,
+and key-value entries set with a `ttl`. Expired rows are hidden from every read **at once**; a
+background sweep deletes them to free the space:
+
+- it runs every `sweepInterval` ms (option of `new Antopus()` / `antopus()`, default 60 000;
+  `0` turns it off) on a timer that never keeps the process alive;
+- it first checks, with a plain read, whether anything is due, and only then takes the write lock;
+- it deletes in small batches (100 rows per transaction) with a pause in between, so other
+  writers get their turn; the rows are looked up under the write lock, so processes sweeping the
+  same file never delete a row twice; a database locked by another process is left for the next
+  round;
+- `await db.sweepExpired()` runs it now and returns how many rows were deleted.
+
+It works the same on encrypted databases.
+
+---
+
+## Backup, restore and check
+
+```typescript
+const b = await db.backup('./backups/shop-2026-11-21.arifdb');   // while the app keeps writing
+await Antopus.restore('./backups/shop-2026-11-21.arifdb', './shop.arifdb');   // the target must be closed
+const report = await db.check();   // { ok: true, problems: [], stats } when all is well
+```
+
+**`db.backup(file)`** copies the database into a file that is a complete database on its own,
+holding every transaction committed when the backup started. How it stays consistent without
+stopping the app: under the write lock, a checkpoint moves every committed change into the
+database file; then the lock is given back and the file is copied while writers go on. Between
+checkpoints, commits only append to the log (`<file>.wal`), so the copied bytes do not change;
+automatic checkpoints of this process wait until the copy is done, and if another process
+checkpoints meanwhile, the copy is made again (after three tries, under the write lock). The copy
+is written next to the target and renamed into place, so the target is never half written. The
+result says `{ file, bytes, encrypted, keyFile, method }`. An in-memory database backs up to a
+plain database file.
+
+**Encrypted databases** give encrypted backups: the same key opens them (a byte-for-byte copy
+keeps the file id and the wrapped data key). A database encrypted with an automatic key
+(`encryption: true`) needs its key file `<data folder>/keys/<id>.key` to open; the backup never
+contains it (that would defeat the encryption). `backup()` returns its path as `keyFile`: keep a
+copy of it apart from the backups. Restoring such a backup on a machine without the key file
+fails with `KEY_REQUIRED` unless you pass the copy: `Antopus.restore(backup, target, { keyFile })`
+checks that it opens the backup and installs it.
+
+**`Antopus.restore(backup, target)`** checks that the backup is an Antopus database, refuses a
+target that is open (in this process or another one), removes the target's old log (it belongs
+to the old file), and puts the backup in place with the same copy-and-rename.
+
+**`db.check()`** reads the whole database and changes nothing. It verifies the header (magic,
+format, identity stamp, flags, and for an encrypted file its key block), that every page can be
+read (encrypted: every page's authentication tag, also of unused pages), every B-tree (page
+types, cells inside their page, keys in order and inside their parent's range, child and leaf
+links, overflow chains, entry counts against the catalog), that no page is used twice (two trees,
+a tree and the free list, a loop), the free list, that rows decode and sit under their own primary
+key, and that indexes agree with rows (missing entries, entries for no row, unique entries
+pointing at the wrong row). Each problem has a `kind`, a `message` naming the page, table or index,
+and `page` / `table` / `index`. Pages that nothing uses (left by `DROP TABLE` until
+`Antopus.compact()`) are counted in `stats.unusedPages`, not reported. Writers may go on while it
+runs (a check that overlaps a commit is run again, the last time under the write lock).
+`Antopus.check(file, { encryptionKey? })` opens, checks and closes a file.
+
+### Closing
+
+`db.close()` checkpoints everything into the database file and removes the log. A database
+still open when the process has nothing left to do is closed the same way on `beforeExit`; that
+never keeps the process alive, runs once per database, and is skipped for databases already
+closed. (`process.exit()` and signals skip `beforeExit`: a write lock held at `process.exit()`
+is still released, one left by a killed process is detected as stale, and the next open recovers
+committed work from the log as usual.)
+
+---
+
+## Transactions & durability
+
+Every write is all-or-nothing. A statement, its index updates, the search indexes that follow the table and any file chunks are committed together. Group several writes with `db.transaction()` (everything inside joins automatically, including the ORM, collections and storage) or with SQL:
+
+```typescript
+await db.transaction(async () => {
+  await db.run('UPDATE accounts SET balance = balance - ? WHERE id = ?', [10, 1]);
+  await db.run('UPDATE accounts SET balance = balance + ? WHERE id = ?', [10, 2]);
+}); // throws → nothing was saved
+
+await db.exec('BEGIN; INSERT INTO t (id) VALUES (1); COMMIT;');
+```
+
+Commits go to a write-ahead log (`<file>.wal`) first and are copied into the database file in the background. A crash or killed process never leaves half a change behind, and the next open replays committed work.
+
+| `synchronous` | Survives | Cost |
+| :--- | :--- | :--- |
+| `'normal'` (default) | the app crashing or being killed | fast |
+| `'full'` | power loss | slower writes |
+| `'off'` | nothing guaranteed | fastest, for rebuildable data |
+
+### Several processes, one file
+
+A web server, a worker and Studio can all open the same database at once:
+
+- **Writers take turns** through a lock file (`<file>.lock`). A lock left by a crashed process is detected and cleared. `busyTimeout` (default `5000` ms) sets how long a write waits before failing.
+- **Readers stay current.** Before each statement, a connection picks up what other processes committed, including new tables. The check is a single 8-byte read when nothing changed.
+- **Reads are consistent.** A query that overlaps another process's commit or checkpoint is re-run, so it never sees half a transaction.
+
+```typescript
+const db = new Antopus({ path: './app.arifdb', synchronous: 'normal', busyTimeout: 10_000 });
+await db.refresh(); // happens automatically before every statement; call it to update early
+```
+
+---
+
+## Documents
+
+Schemaless JSON documents with MongoDB-style operators, on the same ACID engine:
+
+```typescript
+const orders = db.collection('orders');
+
+const order = await orders.insert({ customer: 'Alice', total: 149.99, shipping: { city: 'Tokyo', status: 'shipped' } });
+const found = await orders.findById(order._id);          // O(log n)
+const big = await orders.find({ 'shipping.status': 'shipped', total: { $gt: 100 } });   // $gt $lt $in $ne …
+
+// Documents that expire: hidden once their time is up, deleted by the background sweep
+const cache = db.collection('cache', { ttl: 'expiresAt' });
+await cache.insert({ key: 'rates', value: [1, 2], expiresAt: Date.now() + 60_000 });  // ms, a Date, or date text
+```
 
 ---
 
@@ -1127,7 +1115,7 @@ await tenantDb.query('SELECT * FROM projects;');   // only org_apple's rows
 
 ## Object storage
 
-Files of any size, stored in the same database file. Each file keeps its content type, size, MD5 checksum and your own metadata.
+Files of any size, stored in the same database file. Each file keeps its content type, size, SHA-256 checksum and your own metadata.
 
 ```typescript
 await db.storage.createBucket('avatars');
@@ -1155,7 +1143,7 @@ const dl = await avatars.downloadStream('videos/intro.mp4', { start: 0, end: 1_0
 await pipeline(dl!.stream, createWriteStream('./part.mp4'));
 ```
 
-A running download keeps reading the version it started with, even if the file is replaced or deleted meanwhile. Whole-file downloads are checked against the stored MD5. Other operations: `stat(key)` (details only), `update(key, { contentType, metadata })` (no re-upload), and the `md5` upload option to reject content that doesn't match.
+A running download keeps reading the version it started with, even if the file is replaced or deleted meanwhile. Whole-file downloads are checked against the stored SHA-256. Other operations: `stat(key)` (details only), `update(key, { contentType, metadata })` (no re-upload), and the `sha256` upload option to reject content that doesn't match.
 
 **Access rules** work like table policies. They filter listings, hide files (download/stat return `null`), and block uploads, updates and deletes:
 
@@ -1186,12 +1174,90 @@ http.createServer(storage).listen(3000);
 | `GET` | `/buckets` | List buckets |
 | `POST` / `DELETE` | `/buckets` `{name}` / `/buckets/:bucket?force=true` | Create / delete bucket (with `allowBucketManagement`) |
 | `GET` | `/buckets/:bucket/files?prefix=&delimiter=&limit=&cursor=` | List files and folders |
-| `PUT` | `/buckets/:bucket/files/<key>` | Upload (streamed). Headers: `Content-Type`, `Content-MD5`, `X-Metadata` (JSON) |
+| `PUT` | `/buckets/:bucket/files/<key>` | Upload (streamed). Headers: `Content-Type`, `X-Content-SHA256`, `X-Metadata` (JSON) |
 | `GET` / `HEAD` | `/buckets/:bucket/files/<key>` | Download, with `Range`, `ETag` / `If-None-Match`, `?download=1` |
 | `PATCH` | `/buckets/:bucket/files/<key>` `{contentType, metadata}` | Update details |
 | `DELETE` | `/buckets/:bucket/files/<key>` | Delete |
 
 Files are served with `Content-Security-Policy: sandbox`, so uploaded HTML or SVG can't run scripts on your site.
+
+</details>
+
+---
+
+## Typed ORM: the builder API
+
+The builder API is the same engine with a Prisma-style surface: the schema is written with `t.*`
+builders and queries take `where` / `include` / `orderBy` objects. Both APIs can be used on one
+database.
+
+The schema is plain TypeScript, so every query and result is fully typed. When the app starts, the database is brought in line with the schema: tables, new columns (existing rows get the defaults), indexes, many-to-many link tables, storage buckets for file fields and search indexes. **Nothing is ever dropped**, so removing a field keeps its data.
+
+```typescript
+import { Antopus, t } from '@bigsur/antopus';
+
+const db = new Antopus('./app.arifdb');
+const orm = db.orm({
+  User: {
+    id: t.id(),                                   // or t.uuid()
+    email: t.string().unique(),
+    name: t.string().optional(),
+    role: t.enum(['admin', 'member']).default('member'),
+    createdAt: t.date().default('now'),
+    avatar: t.file('avatars').optional(),         // stored in blob storage
+    posts: t.hasMany('Post'),
+  },
+  Post: {
+    id: t.id(),
+    title: t.string().search(),                   // full-text searchable
+    body: t.text().search(),
+    published: t.boolean().default(false),
+    meta: t.json<{ views: number }>().optional(),
+    updatedAt: t.date().updatedAt(),
+    author: t.belongsTo('User', { onDelete: 'cascade' }),   // adds authorId
+    tags: t.manyToMany('Tag'),
+  },
+  Tag: { id: t.id(), label: t.string().unique(), posts: t.manyToMany('Post') },
+});
+
+const ada = await orm.user.create({
+  data: {
+    email: 'ada@x.io',
+    name: 'Ada',
+    posts: { create: [{ title: 'Hello', body: 'First post', tags: { connectOrCreate: { where: { label: 'intro' }, create: { label: 'intro' } } } }] },
+  },
+});
+
+const posts = await orm.post.findMany({
+  where: { published: false, author: { email: { endsWith: '@x.io' } }, tags: { some: { label: 'intro' } } },
+  include: { author: true, tags: true },
+  orderBy: { updatedAt: 'desc' },
+  take: 20,
+});
+posts[0].author.email; // string, typed
+
+await orm.post.update({ where: { id: posts[0].id }, data: { published: true, tags: { set: [] } } });
+await orm.post.search('"first post"', { include: { author: true } });     // ranked, with _score
+await orm.user.groupBy({ by: ['role'], _count: { _all: true } });
+await orm.$transaction(async tx => { /* every query in here commits together */ });
+const scoped = orm.$as({ userId: ada.id });                                // row-level security
+```
+
+<details>
+<summary><b>ORM reference</b>: fields, relations, queries, filters</summary>
+
+<br>
+
+| | |
+| :--- | :--- |
+| **Fields** | `t.id`, `t.uuid`, `t.string`, `t.text`, `t.int`, `t.float`, `t.boolean`, `t.date`, `t.json<T>`, `t.enum([...])`, `t.bytes`, `t.file(bucket)`; `.optional()`, `.default(value \| fn \| 'now')`, `.unique()`, `.index()`, `.search()`, `.updatedAt()` |
+| **Relations** | `t.belongsTo` (foreign key `<name>Id`, `onDelete: 'cascade' \| 'setNull' \| 'restrict'`), `t.hasMany`, `t.hasOne`, `t.manyToMany`; use `{ by: 'field' }` when two relations point at the same model |
+| **Queries** | `create`, `createMany`, `findUnique(OrThrow)`, `findFirst(OrThrow)`, `findMany`, `update`, `updateMany`, `upsert`, `delete`, `deleteMany`, `count`, `aggregate`, `groupBy`, `search` |
+| **Filters** | `equals`, `not`, `in`, `notIn`, `lt`/`lte`/`gt`/`gte`, `contains`/`startsWith`/`endsWith` (`mode: 'insensitive'`), `has`; `AND`/`OR`/`NOT`; relations `some`/`every`/`none`/`is`/`isNot` |
+| **Results** | `select` / `include` (nested, with `where`, `orderBy`, `take`, `skip` on lists), `_count`, `orderBy`, `take` / `skip` / `cursor`, `distinct` |
+| **Writes** | nested `create`, `connect`, `connectOrCreate`, `disconnect`, `set`, `delete`; numbers `increment` / `decrement` / `multiply` / `divide` |
+
+Every write is one transaction, including nested writes, cascades, files and search updates. Errors are `OrmError`s with a `code`: `NOT_FOUND`, `UNIQUE`, `VALIDATION`, `FOREIGN_KEY`, `RESTRICT`, `SCHEMA`. File fields return `{ bucket, key, size, contentType, etag }`; read the content with `orm.$download(ref)`.
 
 </details>
 
@@ -1207,6 +1273,16 @@ kinds), **semantic search** over every vector index (works offline with the buil
 embedder), a **key-value browser** (namespaces, keys by prefix, values, delete), search indexes
 with highlighted results and facets, and storage buckets with uploads. Everything is served by
 the one local server: no CDN, no external files.
+
+<p align="center">
+  <img src="assets/screens/studio-graph.png" alt="Studio: the graph view, a record and its neighbours" width="820"><br>
+  <sub>The graph view: click a record to open its neighbours</sub>
+</p>
+<p align="center">
+  <img src="assets/screens/studio-sql-explain.png" alt="Studio: the SQL console with EXPLAIN" width="400">
+  <img src="assets/screens/studio-semantic-search.png" alt="Studio: semantic search" width="400"><br>
+  <sub>EXPLAIN in the SQL console, and semantic search with the built-in offline embedder</sub>
+</p>
 
 ```bash
 npx antopus                              # the default database
@@ -1239,6 +1315,8 @@ against what exists before using it. The graph views read through `db.graph`, so
 apply: a record a policy hides does not appear in the picture, in neighbour lists, counts or
 search results. Internal `_antopus_` tables are not shown as tables.
 
+---
+
 ## Command line
 
 ```bash
@@ -1261,24 +1339,111 @@ variable. Exit codes: 0 done, 1 failed (with the reason, no stack trace), 2 foun
 
 ---
 
+## Limits
+
+What Antopus does not do, or does slower. The details are in the sections above, in
+[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) and in [PEN_TEST_REPORT.md](PEN_TEST_REPORT.md).
+
+**Speed and scale**
+- It is pure TypeScript, and SQLite's engine is C. In the [benchmarks](#benchmarks), Drizzle on
+  better-sqlite3 writes 2.6 to 6.8 times faster. Finds on an index that return about 200 rows are 6 to 8
+  times slower than Prisma and Drizzle, and loading many parents with their children is about 4 times
+  slower.
+- One writer at a time per file. Writers in several processes take turns through a lock file, so more
+  processes buy safety, not write speed.
+- Statements run on the main thread. `limits.joinRows`, `limits.recursion` and `limits.recursiveRows`
+  bound how much work a statement does, not how long it takes. Within the defaults, a statement can take
+  seconds: on the benchmark server, 9 million join combinations took about 7 s. Use lower `limits` when
+  SQL comes from someone you do not trust, such as an MCP client or `db.ask`.
+- Statements that must scan or rank a whole large table take seconds. Examples are a search term that
+  matches every row, a `GROUP BY`, or a sort on a column without an index over hundreds of thousands of
+  rows.
+- The file never shrinks by itself. `Antopus.compact` or `npx antopus compact` shrinks it, and needs the
+  file closed everywhere.
+
+**SQL**
+- It is a subset of SQL:
+  - no window functions, triggers, `RIGHT` / `FULL` joins, `INTERSECT` / `EXCEPT` or `DROP COLUMN`
+  - no `CAST(… AS …)`
+  - a smaller set of functions than SQLite (for example no `strftime` or `printf`)
+- `REFERENCES` and `CHECK` in `CREATE TABLE` are accepted but **not enforced**. Relations and checks are
+  enforced by the simple API and the builder API (`'User'`, `min()`, `email`, `t.belongsTo` ...), not by
+  SQL.
+- History (`$history`) and automatic embeddings do not see changes made with SQL directly. Embeddings
+  follow through the pending queue shortly after.
+
+**Files and versions**
+- A file written by 0.2.x is upgraded to format 2 when 0.3.0 first opens it. **0.2.x cannot open it
+  afterwards.** The `<file>.v1.bak` copy can.
+- A non-empty file that is not an Antopus database is refused, never overwritten.
+- Node.js 20.15 or later only.
+
+**Encryption**
+- It does not notice a whole file, or a page, being replaced by an older copy of itself.
+- Keys are in the memory of the running process.
+- `Antopus.encrypt` does not wipe the old plain file from the disk.
+- Without the key, these stay visible: the file size, when it changes, that it is an encrypted Antopus
+  file, and which page numbers a transaction changed.
+- `encryption: true` keeps the key in a file in your data folder. That protects a copied or leaked
+  database file, not a machine someone has taken over.
+- `:memory:` databases are never encrypted.
+- Fields with `lookup` show which records have equal values.
+
+**Security**
+- The Studio has no login. It listens on localhost and refuses foreign `Host` headers and cross-site
+  writes. Do not expose it to a network without your own authentication in front.
+- The key-value store is not covered by row-level security: `db.as(ctx).kv` is the same store.
+- The MCP HTTP transport checks the token and the Origin but not the `Host` header. It answers with JSON
+  only (no server-sent events).
+- A release signature proves the installed files are the ones the release key signed. A build from source
+  is not signed.
+
+**AI**
+- The default `basic()` embedder matches wording, not meaning.
+- Above 10 000 vectors, HNSW is approximate (pass `exact: true` to compare every vector).
+- One vector per field.
+- With a hosted embedder or chat model, the text of `embed` fields and the results of tools leave the
+  machine.
+
+---
+
 ## Benchmarks
 
-*Node v24, Windows 64-bit, file-backed database with the write-ahead log, every write durable and atomic.*
+Antopus 0.3.0, Prisma 7.10.1 and Drizzle 0.45.4 (both on SQLite through better-sqlite3) were run on the
+same data and operations, on files on disk. The machine was a shared 4-vCPU VPS with Node 22. Each
+suite ran 3 times and the table shows the median. Settings: Antopus `synchronous: 'normal'`; SQLite in
+WAL mode with `synchronous=NORMAL`. Full method, versions and caveats are in
+**[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)**; the code is in [`bench/`](bench/).
 
-| Operation | Throughput |
-| :--- | ---: |
-| Point lookup by primary key | ~120,000 queries / sec |
-| Inserts, one transaction each | ~15,000 / sec |
-| Inserts inside one transaction | ~37,000 / sec |
-| ORM `findUnique` by id / by unique field | ~107,000 / ~68,000 per sec |
-| ORM `create` | ~11,000 / sec |
-| Vector kNN, 20,000 × 384 dims, exact | ~55 ms per query |
+| Operation | n | Antopus | Prisma | Drizzle |
+| :--- | ---: | ---: | ---: | ---: |
+| Insert one by one (1 tx) | 10 000 | 6 164 ops/s | 4 663 ops/s | **16 078 ops/s** |
+| Insert bulk | 10 000 | 7 124 ops/s | 11 059 ops/s | **48 315 ops/s** |
+| Get by id | 10 000 | **23 382 ops/s** | 6 065 ops/s | 11 812 ops/s |
+| Find on an index (~202 rows) | 1 000 | 277 ops/s | 1 770 ops/s | **2 333 ops/s** |
+| Load 1 200 parents + 10 000 children | 5 | 91.6 ms | 25.0 ms | **22.4 ms** |
+| Load one parent + 10 children | 1 000 | 3 151 ops/s | 3 107 ops/s | 3 106 ops/s |
+| Count all | 1 000 | **136 078 ops/s** | 1 573 ops/s | 18 231 ops/s |
+| Count filtered (indexed) | 1 000 | 2 645 ops/s | 6 423 ops/s | **11 184 ops/s** |
+| Update by id (1 tx) | 10 000 | 4 106 ops/s | 5 655 ops/s | **16 908 ops/s** |
+
+How these compare:
+
+- Drizzle on better-sqlite3 is the fastest at every write and at most reads. It is 2.6× Antopus on
+  one-by-one inserts, 6.8× on bulk inserts and 4× on updates.
+- Antopus is also slower than Prisma at bulk inserts, updates, filtered finds and counts on an index, and
+  loading many parents with their children.
+- Antopus is faster at get by id (2× Drizzle, 3.9× Prisma) and at counting a whole table, which it reads
+  from a stored count.
+- Loading one parent with its children takes the same time in all three.
+- The server is shared and noisy, so differences under about 1.3× are noise.
 
 ```bash
-npm run bench
+cd bench && npm install && npx prisma generate && npm run bench   # see BENCHMARK_REPORT.md first
+npm run bench                                                     # Antopus's own micro-benchmarks
 ```
 
-### At scale: a million relational rows
+### At scale: a million relational rows (measured with 0.2.x)
 
 A stress test on a 4-core Linux box (ext4 SSD, durable WAL): **100,000 users → 600,000 posts → 300,000 comments ≈ 1,000,000 rows** in one file, with unique, B-tree and full-text indexes and cascade foreign keys.
 
@@ -1297,33 +1462,42 @@ What the numbers teach: indexed and point reads stay in the low milliseconds at 
 
 ---
 
-## Security & Penetration Testing
+## Security
 
-Antopus undergoes automated security, penetration, and stress testing. A dedicated 41-vector security test suite covers the STRIDE threat model across the engine core:
+Three rounds of penetration testing ran each attack against the real engine, on the source and on the
+built package. They are written up honestly, including what was found, in
+**[PEN_TEST_REPORT.md](PEN_TEST_REPORT.md)**.
 
-| Threat Category | Audited Vector | Security Guarantee |
-| :--- | :--- | :--- |
-| **SQL Injection (SQLi)** | Parameter bindings, grammar escapes, quote boundaries | Literals never execute as SQL grammar; strict AST isolation |
-| **ReDoS & LIKE Fuzzing** | Regex metacharacters in `LIKE` (`.*`, `(a+)+$`, `?`) | Metacharacters automatically escaped into literal matches |
-| **Multi-Tenant RLS** | Cross-tenant `SELECT`, `INSERT`, `UPDATE`, `DELETE` | Zero data leakage; unauthorized rows completely omitted |
-| **Context Spoofing** | Prototype tampering (`__proto__`), fake system context | Strict context object validation; `SYSTEM_CONTEXT` is a unique symbol |
-| **Path Traversal** | Bucket names, blob keys (`../`, `\0`, absolute paths) | Directory separators and NUL bytes rejected (`StorageError: INVALID`) |
-| **Storage Integrity** | Tampered uploads, mismatched MD5 hashes | Checksum verification rejects corrupted uploads (`CHECKSUM_MISMATCH`) |
-| **WAL Bit-Flip Injection** | Corrupted disk log records, severed writes | CRC32 validation discards corrupted tail and recovers clean state |
-| **Memory & Slotted Pages** | Truncated byte buffers, negative slot offsets | Out-of-bounds reads return `null`; oversized writes rejected |
-| **Cache Starvation** | 8-page buffer pool (32KB cache) under 1,000-row churn | Continuous LRU page eviction and disk flushing without corruption |
-| **NoSQL Prototype Safety**| Documents containing `__proto__` / `constructor` | Global `Object.prototype` protected from pollution |
-| **HTTP Studio & REST API** | Malformed JSON, unmapped indices, internal table access | `_storage_*` and `_search_*` tables shielded from external inspection |
+| Round | What | Result |
+| :-- | :-- | :-- |
+| 1 and 2 (0.2.5–0.2.7) | SQL injection, ReDoS, RLS, Studio API, prototype pollution, storage paths | 7 issues found and fixed (2 high ReDoS, Studio injection and CORS, prototype traversal, MD5, body cap); 41 checks pass on `src` and `dist` |
+| 3 (0.3.0) | encryption tampering and keys, the new SQL, simple API, graph, key-value, AI tools, `db.ask`, MCP, the Studio's new endpoints, AI adapters, release signatures | 6 issues found and fixed (a partial API key in AI error text, hostile scrypt settings, unterminated strings, a counter overflow, MCP session growth, a leftover log after a failed open); 22 cases pass on `src` and `dist` |
+
+Round 3 runs in CI as `src/security.test.ts`, with each attack written as a test. The open limits are
+listed under [Limits](#limits).
 
 ```bash
-# Run the 41-vector penetration and security test suite
-npm run test:security
-
-# Run the complete test suite (214 tests across 57 suites)
-npm test
+npm test                                  # 738 tests, including the round-3 security cases
+npx tsx test/pentest3.mts both            # round 3 against src/ and dist/ (test/ is not in the repository)
 ```
 
-For the comprehensive methodology, vulnerability assessments, and verification details, read the **[Penetration Testing & Security Audit Report](PEN_TEST_REPORT.md)**.
+### Verifying a release
+
+Every release is signed. The build writes `dist/SIGNATURE.json`, which holds the SHA-256 of every file in
+the package and an Ed25519 signature over that list. The public key is built into Antopus.
+
+```bash
+npx antopus verify
+# valid: the 143 files of @bigsur/antopus 0.3.0 match the release signature (key 5e5ef03a3bbf6e93e5dc757b04991865).
+```
+
+`verify` fails when:
+
+- a file was changed, added or removed
+- `SIGNATURE.json` was edited
+- the package was signed by any key other than the release key
+
+A build you make from source is not signed, and `verify` says so (exit 2).
 
 ---
 
@@ -1331,14 +1505,20 @@ For the comprehensive methodology, vulnerability assessments, and verification d
 
 ```
 src/
-├── storage/       pages (4KB slotted), LRU buffer pool, free list, overflow chains, VFS, transactions
-├── wal/           write-ahead log: checksummed page images, crash recovery, cross-process lock
+├── storage/       pages (4KB slotted), LRU buffer pool, free list, overflow chains, VFS, transactions, v1→v2 upgrade
+├── crypto/        page and log encryption, key block, keys, field encryption and passwords
+├── wal/           write-ahead log: checksummed (or sealed) page images, crash recovery, cross-process lock, group commit
 ├── btree/         on-disk B+ trees with linked leaves (tables and indexes)
 ├── parser/        zero-dependency SQL lexer and parser
 ├── engine/        catalog (schemas, indexes, counters) and query executor (planner, aggregates)
 ├── collection/    document store
 ├── graph/         property graph: push JSON, value and edge indexes, traversal, paths
-├── orm/           schema builders (t.*), typed client, automatic schema sync
+├── orm/           the simple API (schema strings), schema builders (t.*), typed client, automatic schema sync
+├── ai/            embedders, chat models, vector indexes, tools, db.ask, MCP server
+├── kv/            key-value store
+├── watch/         live queries (change feed across processes)
+├── maintenance/   backup, restore, check, expiry sweep
+├── release/       release signatures (verify)
 ├── search/        analyzers, inverted index + BM25, query DSL, vectors, geo, REST handler
 ├── blob/          object storage and its HTTP handler
 ├── rls/           row-level security policies
@@ -1354,10 +1534,11 @@ src/
 
 | Layer | Details |
 | :--- | :--- |
-| Page 0 | magic `ANTOPUS1`, version, catalog B+ tree root, free-list head |
+| Page 0 | magic `ANTOPUS1`, format version 2, catalog B+ tree root, free-list head, flags, identity stamp |
+| Encrypted files | a plaintext key block (file id, scrypt settings, wrapped data key, key check) followed by pages sealed with AES-256-GCM (12-byte nonce, 16-byte tag; the file id and page number are bound in) |
 | Pages | 4KB, 16-byte header (type, item count, free pointer, next/prev page), slotted records |
 | Rows | compact binary records; values larger than a page spill into overflow chains |
-| WAL | 16-byte header (magic, checkpoint generation, commit counter) followed by CRC32-checked page records; a transaction counts once its COMMIT record is intact |
+| WAL | 16-byte header (magic, checkpoint generation, commit counter) followed by page records with a CRC32 seeded from the signature (sealed and authenticated in an encrypted database); a transaction counts once its COMMIT record is intact |
 | Checkpoints | committed pages are copied into the database file when the log reaches ~16 MB, on open after a crash, and on close |
 
 </details>
@@ -1368,18 +1549,32 @@ src/
 
 ```bash
 npm install
-npm test          # node:test suite (tsx), including multi-process tests
-npm run build     # tsup → dist/ (ESM, split into chunks, minified, .d.ts); then dist/cjs/ (CommonJS, same layout)
-npm run bench     # benchmarks
+npm test          # 738 tests (node:test via tsx), including multi-process, crash and security tests
+npx tsc --noEmit -p .
+npm run build     # tsup → dist/ (ESM, chunks, minified, .d.ts), dist/cjs/ (CommonJS), then signs dist/ if the release key is present
+npm run bench     # micro-benchmarks; bench/ has the comparison with Prisma and Drizzle
+node scripts/add-signature-headers.mjs   # adds the signature line to new source files
 ```
+
+---
 
 ## License
 
-Antopus is free to use under the **[Antopus Software License](LICENSE)** — a proprietary, source-available license from BigSur Corp. You may install it, run it and embed it in your own applications at no cost. The source is published so you can read and evaluate it, but Antopus is **not open source**. For uses beyond the license, contact connect@bigsur.in
+Antopus is **source-available** under the **[Antopus Source-Available License, version 1.0](LICENSE)**.
+It is not open source: the license is not OSI-approved.
+
+- **You may** use, copy, modify and fork it, including commercially, free of charge.
+- **You must** keep the copyright and signature notices in every file. Show "Based on Antopus by Arif
+  Hussain" in your documentation and in any about or help output.
+- **You may not** use the name "Antopus", its logo or the `.arifdb` format name to name or brand another
+  product, or pass the software off under another name as your own work. Forks need their own name.
+- There is no warranty. Anyone who breaks the terms loses the license.
+
+Questions: connect@bigsur.in
 
 <div align="center">
 <br>
 <img src="assets/icon.svg" width="40" alt="Antopus">
 <br>
-<sub>Built from scratch in TypeScript. Zero dependencies.</sub>
+<sub>Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved</sub>
 </div>

@@ -24,6 +24,8 @@ import { AiError } from './errors.js';
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_MESSAGE_BYTES = 1024 * 1024;
+/** Session ids kept by the HTTP transport (oldest dropped first) */
+const MAX_SESSIONS = 1000;
 const SCHEMA_URI = 'antopus://schema';
 
 export interface McpOptions {
@@ -262,7 +264,8 @@ export async function serveHttp(db: Antopus, options: HttpServeOptions): Promise
       size += chunk.length;
       if (size > MAX_MESSAGE_BYTES) {
         refused = true;
-        reply(413, { error: `Body larger than ${MAX_MESSAGE_BYTES} bytes` });
+        // The rest of the body is not read: the connection cannot be used again
+        reply(413, { error: `Body larger than ${MAX_MESSAGE_BYTES} bytes` }, { connection: 'close' });
         req.destroy();
         return;
       }
@@ -280,6 +283,9 @@ export async function serveHttp(db: Antopus, options: HttpServeOptions): Promise
       const headers: Record<string, string> = {};
       if (msg && typeof msg === 'object' && (msg as any).method === 'initialize') {
         const sid = randomUUID();
+        // Session ids are handed out, not required; keep only the newest ones so a client that
+        // initializes again and again cannot grow this set without end
+        if (sessions.size >= MAX_SESSIONS) sessions.delete(sessions.values().next().value!);
         sessions.add(sid);
         headers['mcp-session-id'] = sid;
       }

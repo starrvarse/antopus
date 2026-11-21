@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import { describe, test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import { spawn } from 'node:child_process';

@@ -340,12 +340,12 @@ async function main(): Promise<number> {
       const r = verifyRelease(dir);
       if (p.flags.has('--json')) console.log(JSON.stringify(r, null, 2));
       else if (r.status === 'unsigned') {
-        console.log(`This build is not signed: there is no ${SIGNATURE_FILE} in ${r.dir}.`);
+        console.log(`unsigned: This build is not signed: there is no ${SIGNATURE_FILE} in ${r.dir}.`);
         console.log('A development build or one you made yourself is not signed; the releases on npm are.');
       } else if (r.status === 'valid') {
-        console.log(`Verified: ${r.files} files of @bigsur/antopus ${r.packageVersion} match the release signature (key ${r.keyId}).`);
+        console.log(`valid: the ${r.files} files of @bigsur/antopus ${r.packageVersion} match the release signature (key ${r.keyId}).`);
       } else {
-        console.log(`NOT verified: ${r.dir}`);
+        console.log(`invalid: NOT verified: ${r.dir}`);
         for (const pr of r.problems.slice(0, 50)) console.log(`  - ${pr}`);
         if (r.problems.length > 50) console.log(`  ... and ${r.problems.length - 50} more`);
       }

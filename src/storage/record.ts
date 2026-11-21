@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 /**
  * High-performance binary row serialization.
  * Encodes typed columns into compact Uint8Array payloads for Slotted Pages.

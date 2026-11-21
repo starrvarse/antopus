@@ -1,57 +1,74 @@
-Antopus Software License
+Antopus Source-Available License, version 1.0
 
-Copyright (c) 2026 BigSur Corp. All rights reserved.
+Copyright (c) 2026 Arif Hussain, BigSur Corp. All rights reserved.
 
-Antopus, including its database engine, command-line tool, Studio, type
-definitions and documentation (the "Software"), is proprietary software owned
-by BigSur Corp. Its source code is published for transparency and for use
-under this license. Publication of the source does not make the Software open
-source and grants no rights beyond those set out below.
+This license covers Antopus: its database engine, file format, command-line
+tool, Studio, type definitions, documentation and every other file in this
+repository and in the published packages (together, the "Software").
 
-1. Use. You may download and install the official releases of the Software
-   published by BigSur Corp. (for example from the npm registry), run them,
-   and embed the Software in your own applications and distribute it as part
-   of those applications, free of charge, subject to these terms.
+The source code is available to read, use and change under the terms below.
+It is source-available, not open source: this license is not approved by the
+Open Source Initiative, and the terms in sections 2 and 3 apply to everyone.
 
-2. Restrictions. Except as expressly allowed above or by a separate written
-   agreement with BigSur Corp., you may not:
-   a. modify, translate or create derivative works of the Software;
-   b. distribute, sell, rent, lease, sublicense or otherwise transfer the
-      Software on its own or as part of a competing library or product, or
-      offer the Software to third parties as a hosted service;
-   c. remove or alter any copyright, trademark or other notice in the
-      Software.
+1. What you may do
 
-3. Source code. The source code is made available (for example on GitHub and
-   in published packages) so you can read, evaluate and use the Software under
-   this license. It is not contributed to the public domain or placed under an
-   open-source license. For a separate written agreement covering uses not
-   permitted here, contact connect@bigsur.in
+   Anyone may use, copy, modify and fork the Software, and distribute it on
+   its own or as part of their own work, for any purpose, including
+   commercial use, free of charge, as long as they follow sections 2 and 3.
 
-4. No third-party components. The Software has no third-party runtime
-   dependencies. Any build or development tools distributed separately remain
-   under their own licenses.
+2. Notices and credit that must stay
 
-5. Trademarks. "Antopus" and the Antopus logos are trademarks of BigSur Corp.
-   This license grants no right to use them.
+   a. Every copy and every fork, in whole or in part, must keep the copyright
+      notice above, this license, and the signature notice found at the top
+      of the files ("Antopus · © 2026 Arif Hussain · BigSur Corp. · All
+      rights reserved") in every file that carries it, including built
+      files. Do not remove or change these notices.
 
-6. Earlier releases. Copies of the Software released under the MIT license
-   before this license took effect — including releases made under the name
-   "LiteDB" or the package name "@bigsur/litedb" — remain under the MIT
-   license. This license applies to every later release, including all
-   releases under the name "Antopus" / "@bigsur/antopus".
+   b. Every copy and every fork must show the words
 
-7. No warranty. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
-   KIND, EXPRESS OR IMPLIED, INCLUDING THE WARRANTIES OF MERCHANTABILITY,
-   FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+         Based on Antopus by Arif Hussain
 
-8. Limitation of liability. TO THE EXTENT PERMITTED BY LAW, IN NO EVENT SHALL
-   BIGSUR CORP. BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
-   IN CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH
+      in its documentation (for example its README) and in any "about",
+      "help" or "version" output or screen it has.
+
+3. Names and passing off
+
+   a. The name "Antopus", the Antopus logo and the name of the ".arifdb"
+      file format may not be used to name or brand any other product,
+      project, package or service, and may not be used in a way that
+      suggests a fork is the original or is endorsed by its authors.
+
+   b. The Software may not be redistributed under a different name and
+      presented as an original work.
+
+   c. A fork must use a different name of its own, and must keep the credit
+      required by section 2.
+
+   Using the name "Antopus" only to say truthfully that your work is based on
+   or works with Antopus is allowed.
+
+4. No warranty; limitation of liability
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+   PARTICULAR PURPOSE AND NON-INFRINGEMENT. TO THE EXTENT PERMITTED BY LAW,
+   IN NO EVENT SHALL ARIF HUSSAIN, BIGSUR CORP. OR ANY CONTRIBUTOR BE LIABLE
+   FOR ANY CLAIM, LOSS OF DATA, DAMAGES OR OTHER LIABILITY, WHETHER IN
+   CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH
    THE SOFTWARE OR ITS USE.
 
-9. Termination. This license ends automatically if you breach it. On
-   termination you must stop using the Software and delete your copies, except
-   for copies already embedded in applications you distributed under section 1.
+5. Ending the license
+
+   Anyone who breaks these terms loses the rights this license gives them,
+   automatically and from that moment. The license of everyone else, and of
+   people who received copies from them in good standing, is not affected.
+
+6. Earlier releases
+
+   Copies released under the MIT license before this license took effect,
+   including releases under the name "LiteDB" or the package name
+   "@bigsur/litedb", remain under the MIT license. Releases made under the
+   earlier "Antopus Software License" may be used under either that license
+   or this one.
 
 Questions about this license: connect@bigsur.in

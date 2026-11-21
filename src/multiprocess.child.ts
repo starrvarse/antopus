@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 // Helper process for multiprocess.test.ts: opens the database and runs one scenario
 import { Antopus } from './index.js';
 

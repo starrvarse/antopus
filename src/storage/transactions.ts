@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { BufferPoolManager } from './buffer_pool.js';
 

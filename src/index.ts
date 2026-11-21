@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import * as fs from 'node:fs';
 import * as nodePath from 'node:path';
 import { VFS, MemoryVFS, FileVFS } from './storage/vfs.js';
@@ -15,7 +16,7 @@ import { KeyValue, kvExpiredDue, sweepKv } from './kv/kv.js';
 import { DEFAULT_SWEEP_INTERVAL, Sweeper, type SweepTarget } from './maintenance/ttl.js';
 import { checkDatabase, type CheckProblem, type CheckResult } from './maintenance/check.js';
 import { checkBackupFile, copyPrefix, openElsewhere, restoreFile, syncFolder, type RestoreOptions } from './maintenance/backup.js';
-import { FileWal, LogChanges, MemoryLog, PageLog, StaleReadError, SyncMode, installLockExitHook } from './wal/wal.js';
+import { FileWal, LogChanges, MemoryLog, PageLog, StaleReadError, SyncMode, installLockExitHook, removeEmptyLog } from './wal/wal.js';
 import { TransactionManager } from './storage/transactions.js';
 import { OrmClient, OrmEngine, OrmHost, createClient } from './orm/client.js';
 import type { SchemaDef } from './orm/schema.js';
@@ -442,9 +443,16 @@ export class Antopus {
         if (catalog.getTable('_antopus_vectors')) await this.loadAi();
       } catch (err) {
         this.initFailed = true;
+        // The key the app passed is not kept: only the keys derived from it are
+        if (key?.kind === 'raw') wipe(key.key);
+        key = null;
+        // A database that did not open releases its files at once, without waiting for a
+        // close() the app may never call: otherwise the empty log it created (or one a later
+        // open sealed because this connection was still listed) stays behind and blocks a later
+        // Antopus.decrypt / open. A log with records or one another connection uses is kept.
+        await this.releaseFailedOpen().catch(() => {});
         throw err;
       } finally {
-        // The key the app passed is not kept: only the keys derived from it are
         if (key?.kind === 'raw') wipe(key.key);
         key = null;
       }
@@ -1503,6 +1511,10 @@ export class Antopus {
     }
     const tmp = `${file}.compact`;
     for (const leftover of [tmp, `${tmp}.wal`]) fs.rmSync(leftover, { force: true });
+    // An empty log nobody uses, left by a connection that ended without closing, may be of the
+    // other kind (the sealed log of an encrypted database next to a plain file, or the other way
+    // round): it holds nothing, and opening the file next to it would refuse it
+    removeEmptyLog(file);
     const before = fs.statSync(file).size;
 
     const src = new Antopus({ path: file, ...(mode !== 'encrypt' && key !== undefined ? { encryptionKey: key } : {}) });
@@ -1601,6 +1613,9 @@ export class Antopus {
     const oldKeyFile = mode === 'decrypt' && from?.source === KeySource.KeyFile ? from.id : null;
     await dst.close();
     await src.close();
+    // The (empty) log of the old file must not end up next to the new one: after encrypt or
+    // decrypt it is of the wrong kind, and the new file would refuse it
+    removeEmptyLog(file);
 
     // Swap files; keep the original until the new one is in place
     const backup = `${file}.old`;
@@ -1620,6 +1635,30 @@ export class Antopus {
   }
 
   private closing: Promise<void> | null = null;
+  private failedRelease: Promise<void> | null = null;
+
+  /**
+   * The database never opened (wrong or missing key, not a database, ...): nothing was changed,
+   * and nothing is changed now. Its log is not checkpointed or cut by a connection that could
+   * not read it; it is deleted only when it holds no record and no other connection is open
+   * (FileWal.closeUnopened). Runs once, as soon as opening fails; close() then has nothing left
+   * to do.
+   */
+  private releaseFailedOpen(): Promise<void> {
+    if (!this.failedRelease) {
+      this.failedRelease = (async () => {
+        this.closed = true;
+        openDatabases.delete(this);
+        await this.sweeper.stop();
+        await this.feed.stop();
+        await this.vfs.close().catch(() => {});
+        if (this.log instanceof FileWal) await this.log.closeUnopened();
+        else this.log.close();
+        this.txm.dispose();
+      })();
+    }
+    return this.failedRelease;
+  }
 
   /**
    * Graceful database shutdown: watchers and the expiry sweep stop, a transaction left open
@@ -1650,16 +1689,7 @@ export class Antopus {
     await this.initPromise.catch(() => {});
     openDatabases.delete(this);
     if (this.initFailed) {
-      // The database never opened (wrong or missing key, not a database, ...): nothing was
-      // changed, and nothing is changed now. In particular its log is not checkpointed or
-      // deleted by a connection that could not read it.
-      this.closed = true;
-      await this.sweeper.stop();
-      await this.feed.stop();
-      await this.vfs.close().catch(() => {});
-      if (this.log instanceof FileWal) await this.log.closeUnopened();
-      else this.log.close();
-      this.txm.dispose();
+      await this.releaseFailedOpen();
       return;
     }
     await this.storage.idle();

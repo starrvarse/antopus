@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import { test, describe, before, after } from 'node:test';
 import * as assert from 'node:assert';
 import * as crypto from 'node:crypto';

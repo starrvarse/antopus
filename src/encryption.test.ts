@@ -1289,6 +1289,98 @@ describe('Whole-database encryption', () => {
       assert.strictEqual(await count(db, 'people'), 100);
       await db.close();
     });
+
+    test('a failed open that is never closed leaves no log behind; decrypt then gives a file that opens', async () => {
+      let db = new Antopus({ path: file, encryptionKey: PASSPHRASE });
+      await fill(db, 20);
+      await db.close();
+      assert.deepStrictEqual(fs.readdirSync(dir), ['app.arifdb']);
+
+      // Wrong key, and the app never calls close()
+      const wrong = new Antopus({ path: file, encryptionKey: 'not the passphrase' });
+      assert.strictEqual((await failure(wrong.initPromise)).code, 'WRONG_KEY');
+      assert.deepStrictEqual(fs.readdirSync(dir), ['app.arifdb'], 'the failed open released its log, lock and registration');
+      // Queries on it still report why it did not open, and close() is harmless
+      assert.strictEqual((await failure(wrong.getTables())).code, 'WRONG_KEY');
+
+      await Antopus.decrypt(file, PASSPHRASE);
+      assert.deepStrictEqual(fs.readdirSync(dir), ['app.arifdb']);
+      db = new Antopus(file);
+      assert.strictEqual(await count(db, 'people'), 20);
+      await db.close();
+      await wrong.close();
+      assert.deepStrictEqual(fs.readdirSync(dir), ['app.arifdb']);
+
+      // Missing key: the same
+      await Antopus.encrypt(file, KEY);
+      const none = new Antopus(file);
+      assert.strictEqual((await failure(none.initPromise)).code, 'KEY_REQUIRED');
+      assert.deepStrictEqual(fs.readdirSync(dir), ['app.arifdb']);
+    });
+
+    test('a failed open never deletes a log that holds records or that an open connection uses', async () => {
+      const db = new Antopus({ path: file, encryptionKey: KEY });
+      await fill(db, 10);
+      await db.run('INSERT INTO people (id, email) VALUES (?, ?);', [5000, 'live@example.com']);
+      const before = fs.readFileSync(file + '.wal');
+      assert.ok(before.length > LOG_HEADER, 'the open connection has commits in the log');
+      const wrong = new Antopus({ path: file, encryptionKey: OTHER_KEY });
+      assert.strictEqual((await failure(wrong.initPromise)).code, 'WRONG_KEY');
+      assert.ok(fs.existsSync(file + '.wal'));
+      assert.deepStrictEqual(fs.readFileSync(file + '.wal'), before);
+      // The open connection goes on as before
+      assert.strictEqual(await count(db, 'people'), 11);
+      await db.close();
+
+      // A log with commits of a crashed process: kept by a failed open, recovered by the right key
+      const writer = new Antopus({ path: file, encryptionKey: KEY });
+      await writer.run('INSERT INTO people (id, email) VALUES (?, ?);', [5001, 'crashed@example.com']);
+      crash(writer);
+      const kept = fs.readFileSync(file + '.wal');
+      assert.ok(kept.length > LOG_HEADER);
+      const wrong2 = new Antopus({ path: file, encryptionKey: OTHER_KEY });
+      await failure(wrong2.initPromise);
+      assert.deepStrictEqual(fs.readFileSync(file + '.wal'), kept);
+      const right = new Antopus({ path: file, encryptionKey: KEY });
+      assert.strictEqual(await count(right, 'people'), 12);
+      await right.close();
+    });
+
+    test('encrypt and decrypt handle an empty leftover log of the other kind', async () => {
+      // The sealed (empty) log of an encrypted database next to a plain file
+      const sealedLog = Buffer.alloc(LOG_HEADER);
+      sealedLog.write('ANTWAL2E', 0, 'latin1');
+      let db = new Antopus(file);
+      await fill(db, 15);
+      await db.close();
+      fs.writeFileSync(file + '.wal', sealedLog);
+      // Opening refuses it (it cannot tell where it came from); as it holds no record and
+      // nobody uses it, the failed open removes it like its own
+      db = new Antopus(file);
+      assert.ok((await failure(db.getTables())) instanceof FormatError);
+      assert.ok(!fs.existsSync(file + '.wal'));
+      await db.close();
+      // encrypt knows nothing can be in it
+      fs.writeFileSync(file + '.wal', sealedLog);
+      await Antopus.encrypt(file, KEY);
+      assert.deepStrictEqual(fs.readdirSync(dir), ['app.arifdb']);
+
+      // The plain (empty) log next to an encrypted file, then decrypt
+      const plainLog = Buffer.alloc(LOG_HEADER);
+      plainLog.write('ANTWAL02', 0, 'latin1');
+      fs.writeFileSync(file + '.wal', plainLog);
+      await Antopus.decrypt(file, KEY);
+      assert.deepStrictEqual(fs.readdirSync(dir), ['app.arifdb']);
+      // And a sealed empty log left next to the now plain file before decrypt is run again
+      fs.writeFileSync(file + '.wal', sealedLog);
+      await Antopus.encrypt(file, KEY);
+      fs.writeFileSync(file + '.wal', sealedLog);
+      await Antopus.decrypt(file, KEY);
+      db = new Antopus(file);
+      assert.strictEqual(await count(db, 'people'), 15);
+      await db.close();
+      assert.deepStrictEqual(fs.readdirSync(dir), ['app.arifdb']);
+    });
   });
 
   describe('command line', () => {

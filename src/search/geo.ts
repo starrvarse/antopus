@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 /**
  * Geo points: parsing, geohashes and distances.
  *

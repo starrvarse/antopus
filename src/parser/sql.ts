@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 export enum TokenType {
   KEYWORD,
   IDENTIFIER,
@@ -327,7 +328,9 @@ export class SQLLexer {
         const start = ++this.pos;
         let str = '';
         for (;;) {
-          if (this.pos >= len) break;
+          // A string that never ends is an error (it was read to the end of the text, so a
+          // statement with a quote missing ran as something other than what was written)
+          if (this.pos >= len) throw new Error(`Unterminated string: the ${quote === "'" ? 'quote' : 'double quote'} at position ${start - 1} is never closed`);
           const c = this.input[this.pos];
           if (c === quote) {
             // A doubled quote inside the string is one quote character (standard SQL: 'it''s')
@@ -341,7 +344,7 @@ export class SQLLexer {
           if (c === '\\') {
             // The backslash escape stays as before: \' is a quote, \\ a backslash
             this.pos++;
-            if (this.pos >= len) break;
+            if (this.pos >= len) continue;
           }
           str += this.input[this.pos++];
         }

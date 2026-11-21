@@ -14,6 +14,9 @@ import { transform } from 'esbuild';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+/** The signature line on top of every built file (tsup puts it on the ESM files) */
+const BANNER = '// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved';
+
 const dist = path.resolve(process.argv[2] ?? 'dist');
 const out = path.join(dist, 'cjs');
 fs.rmSync(out, { recursive: true, force: true });
@@ -55,6 +58,9 @@ for (const file of walk(dist)) {
     sourcefile: path.basename(file),
     // import('./chunk.js') becomes Promise.resolve().then(() => require('./chunk.js'))
     supported: { 'dynamic-import': false },
+    // Minifying drops the ESM file's banner comment; esbuild adds this one back afterwards
+    // (and shifts the source map by its line)
+    banner: BANNER,
   });
   // Every import() of the bundle loads a chunk by a literal path; none may be left
   if (/(?<![\w$.])import\(\s*["'`]\.{1,2}\//.test(result.code)) {

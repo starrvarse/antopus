@@ -58,6 +58,8 @@ export interface ScryptParams {
 
 /** Cost used for new passphrase keys: N = 2^15, r = 8, p = 1 (about 32 MB and 0.1 s) */
 export const SCRYPT_DEFAULT: ScryptParams = { logN: 15, r: 8, p: 1 };
+/** Most scrypt work (N * r * p) a file may ask for: 16 times the default, about 2 s */
+const MAX_SCRYPT_WORK = 2 ** 22;
 
 /**
  * Settings read from a file are outside input: refuse anything that would make opening the file
@@ -66,7 +68,10 @@ export const SCRYPT_DEFAULT: ScryptParams = { logN: 15, r: 8, p: 1 };
 export function checkScryptParams(params: ScryptParams, where: string): void {
   const { logN, r, p } = params;
   const ok = Number.isInteger(logN) && logN >= 10 && logN <= 20 && Number.isInteger(r) && r >= 1 && r <= 32 && Number.isInteger(p) && p >= 1 && p <= 16 &&
-    128 * 2 ** logN * r <= 256 * 1024 * 1024;
+    128 * 2 ** logN * r <= 256 * 1024 * 1024 &&
+    // Total work N * r * p at most 16 times the default (2^18): a file with hostile settings
+    // could otherwise make each open attempt take about 17 s of CPU (2^25)
+    2 ** logN * r * p <= MAX_SCRYPT_WORK;
   if (!ok) throw new EncryptionError('UNSUPPORTED', `${where}: the stored passphrase settings (scrypt 2^${logN}, r=${r}, p=${p}) are outside what this version accepts`);
 }
 

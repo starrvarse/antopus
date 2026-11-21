@@ -5,7 +5,11 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createReleaseSignature, keyIdOf, signedText, verifyRelease, RELEASE_PUBLIC_KEYS, SIGNATURE_FILE } from './signature.js';
+
+/** Key id of the release key embedded in this version (release key 1) */
+const RELEASE_KEY_ID = '5e5ef03a3bbf6e93e5dc757b04991865';
 
 describe('release signatures (dist/SIGNATURE.json)', () => {
   let dir: string;
@@ -77,12 +81,28 @@ describe('release signatures (dist/SIGNATURE.json)', () => {
     assert.match(verifyRelease(dir, { publicKeys: [pub] }).problems[0], /signature does not match/);
   });
 
-  test('without any release key (this build), nothing can verify as valid', () => {
+  test('the release key is embedded: one Ed25519 public key; a folder signed with any other key does not verify', () => {
+    assert.equal(RELEASE_PUBLIC_KEYS.length, 1);
+    const key = crypto.createPublicKey(RELEASE_PUBLIC_KEYS[0]);
+    assert.equal(key.asymmetricKeyType, 'ed25519');
+    assert.equal(keyIdOf(key), RELEASE_KEY_ID);
     sign();
-    assert.deepEqual(RELEASE_PUBLIC_KEYS, []);
     const r = verifyRelease(dir);
     assert.equal(r.status, 'invalid');
-    assert.match(r.problems[0], /no release key/);
+    assert.match(r.problems[0], /unknown key/);
+    // No public key at all: nothing can verify as valid
+    const none = verifyRelease(dir, { publicKeys: [] });
+    assert.equal(none.status, 'invalid');
+    assert.match(none.problems[0], /no release key/);
+  });
+
+  test('the built package (when dist/ is built) is either signed by the release key and valid, or not signed', t => {
+    const dist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist');
+    if (!fs.existsSync(path.join(dist, 'index.js'))) return t.skip('dist/ is not built');
+    const r = verifyRelease(dist);
+    if (r.status === 'unsigned') return t.skip('dist/ was built without the release key');
+    assert.equal(r.status, 'valid', r.problems.join('; '));
+    assert.equal(r.keyId, RELEASE_KEY_ID);
   });
 
   test('hostile signature files are refused with a reason, never followed', () => {

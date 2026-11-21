@@ -48,3 +48,8 @@ ehthumbs.db
 .vscode/
 *.swp
 *.swo
+
+# Benchmarks: their own install, generated clients and data
+bench/node_modules/
+bench/data/
+bench/*.tgz

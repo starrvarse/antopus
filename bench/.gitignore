@@ -1,0 +1,9 @@
+node_modules/
+*.tgz
+generated/
+data/
+*.db
+*.db-*
+*.arifdb
+*.arifdb.*
+results/

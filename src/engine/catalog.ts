@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import { ColumnDef } from '../parser/sql.js';
 import { BTree } from '../btree/btree.js';
 import { BufferPoolManager } from '../storage/buffer_pool.js';

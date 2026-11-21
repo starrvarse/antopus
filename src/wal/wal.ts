@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -998,6 +999,37 @@ export class FileWal implements PageLog {
     liveTokens.delete(this.token);
     this.releaseLock();
   }
+}
+
+/**
+ * Delete "<file>.wal" if it is a leftover that cannot matter: it holds no record at all (only
+ * its 16-byte header, whatever its kind, plain or encrypted), no live connection is listed for
+ * the database and no live process holds its write lock. Returns true if a file was deleted.
+ * A log with records, or one another open connection may use, is never touched.
+ */
+export function removeEmptyLog(dbPath: string): boolean {
+  const file = path.resolve(dbPath);
+  const walPath = `${file}.wal`;
+  let size: number;
+  try {
+    size = fs.statSync(walPath).size;
+  } catch {
+    return false;
+  }
+  if (size > FILE_HEADER) return false;
+  const conns = readText(`${file}.conns`);
+  if (conns && conns.split('\n').some(line => line && isAlive(line))) return false;
+  const holder = readText(`${file}.lock`);
+  if (holder && isAlive(holder)) return false;
+  // Looked at once more just before: a record appended meanwhile keeps the file
+  try {
+    if (fs.statSync(walPath).size > FILE_HEADER) return false;
+    fs.rmSync(walPath, { force: true });
+  } catch {
+    return false;
+  }
+  if (conns !== null) fs.rmSync(`${file}.conns`, { force: true });
+  return true;
 }
 
 /** A process that exits while holding a write lock releases it (a crash leaves it for the stale check) */

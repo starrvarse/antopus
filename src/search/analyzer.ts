@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 /**
  * Text analysis: turns text into terms (with positions and character offsets) for the
  * inverted index. Analyzers are a tokenizer followed by token filters, like Elasticsearch.

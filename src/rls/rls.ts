@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 export type SecurityAction = 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE';
 
 /**

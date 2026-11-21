@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import { Page } from './page.js';
 import { VFS } from './vfs.js';
 import { FREELIST_HEAD_OFFSET, PageType } from './constants.js';

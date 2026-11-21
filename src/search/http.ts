@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AnalyzerSpec, CustomAnalyzer, FilterName } from './analyzer.js';
 import type { CreateSearchIndexOptions, FieldMapping, SearchEngine, SearchIndex, SearchRequest } from './engine.js';

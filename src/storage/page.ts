@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import { PAGE_SIZE, PAGE_HEADER_SIZE, PageType } from './constants.js';
 
 export interface PageHeader {

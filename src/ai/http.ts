@@ -96,10 +96,12 @@ export async function postJson(spec: RequestSpec, opts: HttpOptions = {}, defaul
         try {
           return JSON.parse(text);
         } catch {
-          throw new AiError('BAD_RESPONSE', `${where} answered with something that is not JSON: ${redact(text.slice(0, 200), spec.secrets)}`);
+          throw new AiError('BAD_RESPONSE', `${where} answered with something that is not JSON: ${shorten(redact(text, spec.secrets), 200)}`);
         }
       }
-      const detail = redact(errorDetail(text), spec.secrets);
+      // Keys are taken out BEFORE the text is shortened: cut first, a key across the cut would
+      // no longer match and its first characters would be shown
+      const detail = errorDetail(redact(text, spec.secrets));
       lastError = new AiError('PROVIDER', `${where} answered ${res.status}${res.statusText ? ' ' + res.statusText : ''}${detail ? `: ${detail}` : ''}`, res.status);
       if (res.status !== 429 && res.status < 500) throw lastError;
       wait = retryAfter(res.headers.get('retry-after'));
@@ -140,8 +142,12 @@ function errorDetail(text: string): string {
   } catch {
     // not JSON: the text itself
   }
-  detail = detail.replace(/\s+/g, ' ').trim();
-  return detail.length > 300 ? detail.slice(0, 300) + '...' : detail;
+  return shorten(detail.replace(/\s+/g, ' ').trim(), 300);
+}
+
+/** A text cut to max characters (call it after redact, never before) */
+function shorten(text: string, max: number): string {
+  return text.length > max ? text.slice(0, max) + '...' : text;
 }
 
 /** A URL for messages: no query string (keys are sometimes passed there) */

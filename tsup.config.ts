@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import { defineConfig } from 'tsup';
 
 /**
@@ -17,10 +18,15 @@ export const ENTRIES = {
   studio: 'src/studio/index.ts',
 };
 
+/** The signature line, on top of every built file (below the "#!" line of the CLI) */
+export const BANNER = '// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved';
+
 export default defineConfig({
   entry: { ...ENTRIES, cli: 'src/cli.ts' },
   format: ['esm'],
-  dts: { entry: ENTRIES },
+  dts: { entry: ENTRIES, banner: BANNER },
+  // Minifying drops comments; a banner is added after that, so it stays
+  banner: { js: BANNER },
   clean: true,
   sourcemap: true,
   splitting: true,

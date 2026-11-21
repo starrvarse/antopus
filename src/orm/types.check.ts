@@ -1,3 +1,4 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import { Antopus, t } from '../index.js';
 
 type IsAny<T> = 0 extends 1 & T ? true : false;
