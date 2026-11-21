@@ -15,6 +15,8 @@ export interface Token {
   pos: number;
   /** For a parameter: its position among the statement's parameters, from 0 */
   index?: number;
+  /** A "double-quoted" token: a name wherever a name is expected, a string anywhere else */
+  quoted?: boolean;
 }
 
 export interface ColumnDef {
@@ -349,7 +351,7 @@ export class SQLLexer {
           str += this.input[this.pos++];
         }
         this.pos++; // Skip closing quote
-        tokens.push({ type: TokenType.STRING, value: str, pos: start });
+        tokens.push(quote === '"' ? { type: TokenType.STRING, value: str, pos: start, quoted: true } : { type: TokenType.STRING, value: str, pos: start });
         continue;
       }
 
@@ -1552,6 +1554,9 @@ export class SQLParser {
     if (t.type === TokenType.IDENTIFIER || t.type === TokenType.KEYWORD) {
       return this.advance().value;
     }
+    // "Order": double quotes let a reserved word name a table or column (a model called Order).
+    // Only plain words are accepted this way; quotes never let other characters into a name.
+    if (t.type === TokenType.STRING && t.quoted && /^[A-Za-z_][A-Za-z0-9_]*$/.test(t.value)) return this.advance().value;
     throw new Error(`Expected identifier, got ${t.value}`);
   }
 

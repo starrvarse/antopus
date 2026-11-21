@@ -441,3 +441,36 @@ describe('The simple statements still run the way they did', () => {
     assert.strictEqual((await rows(db, 'SELECT * FROM users')).length, 4);
   });
 });
+
+describe('Double-quoted names', () => {
+  // A model called Order makes a table "Order"; ORDER is a reserved word, so SQL needs the quotes
+  test('a double-quoted table name may be a reserved word, in FROM, JOIN, INSERT and aliases', async () => {
+    const db = new Antopus(':memory:');
+    await db.exec('CREATE TABLE "Order" (id INTEGER PRIMARY KEY, product_id INTEGER, qty INTEGER); CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price INTEGER)');
+    await db.exec(`INSERT INTO "Order" (id, product_id, qty) VALUES (1, 1, 3); INSERT INTO products (id, name, price) VALUES (1, 'A', 5)`);
+    assert.deepStrictEqual((await db.query('SELECT qty FROM "Order"')).rows, [{ qty: 3 }]);
+    assert.deepStrictEqual((await db.query('SELECT o.qty FROM "Order" AS o')).rows, [{ qty: 3 }]);
+    // New names (aliases, views, columns) stay plain words, quoted or not
+    await assert.rejects(() => db.query('SELECT o.qty FROM "Order" AS "o"'), /Expected alias/);
+    assert.deepStrictEqual((await db.query('SELECT SUM(o.qty * p.price) AS total FROM "Order" o JOIN products p ON p.id = o.product_id')).rows, [{ total: 15 }]);
+    await db.close();
+  });
+
+  test('in a value position a double-quoted token is still a string, as before', async () => {
+    const db = new Antopus(':memory:');
+    await db.exec(`CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO products (id, name) VALUES (1, 'A')`);
+    assert.deepStrictEqual((await db.query('SELECT name FROM products WHERE name = "A"')).rows, [{ name: 'A' }]);
+    await assert.rejects(() => db.query('SELECT * FROM ""'), /Expected identifier/);
+    await db.close();
+  });
+});
+
+describe('Double-quoted names stay plain words', () => {
+  test('quotes do not let spaces, dots or symbols into a name', async () => {
+    const db = new Antopus(':memory:');
+    for (const sql of ['CREATE TABLE "x y" (id INTEGER PRIMARY KEY)', 'CREATE TABLE "a;b" (id INTEGER PRIMARY KEY)', 'SELECT * FROM "a.b"', 'CREATE TABLE "__proto__" (id INTEGER PRIMARY KEY)']) {
+      await assert.rejects(() => db.query(sql), Error, sql);
+    }
+    await db.close();
+  });
+});
