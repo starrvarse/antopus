@@ -228,7 +228,7 @@ by spaces; `a | b | c` is one word whatever the spacing. Fields can also be `t.*
 | `unique` | no two records share the value (indexed); `get()` and links can use it | |
 | `index` | indexed: fast filters, sorting and counting | |
 | `search` | full-text searchable with `.search()` (string, text, enums) | |
-| `embed` | recorded for semantic search; implies `search`. Vectors are made once an embedder is configured (a later release adds the `ai` option); until then it searches as text | |
+| `embed` | the field gets a vector for semantic search (see [AI](#ai)), made automatically on every write; implies `search`. Cannot be combined with `encrypted` | |
 | `encrypted` | stored encrypted (string, text, json); cannot be filtered, sorted or indexed | |
 | `encrypted lookup` | encrypted, plus a keyed fingerprint so exact-match filters and `unique` work | |
 | `min(n)`, `max(n)` | text: length; numbers: value; checked on every write | |
@@ -263,7 +263,7 @@ database opens: the error names the model, the field and the part not understood
 | `remove(filter, { hard? })` | how many were removed |
 | `restore(idOrUnique \| filter)` | `$softDelete` models: the record / how many |
 | `upsert(idOrUnique, data)` | the record, changed if it exists, else added (from the unique value plus `data`) |
-| `search(text, { where?, limit?, skip?, with?, mode? })` | records with `_score`, best first (`mode: 'text'`; semantic modes need an embedder, a later release) |
+| `search(text, { where?, limit?, skip?, with?, mode?, exact? })` | records with `_score`, best first. `mode`: `'text'` (words, BM25), `'semantic'` (meaning, needs `embed` fields), `'hybrid'` (both, fused; the default when the model has `embed` fields). See [AI](#ai) |
 | `verify(idOrUnique, password)` | `true` / `false` (same time for a wrong password and a missing record) |
 | `history(idOrUnique)` | `$history` models: `{ id, action, at, changed, data }[]`, oldest first |
 | `where(filter)` `with(...relations)` `sort(...fields)` `limit(n)` `skip(n)` `select(...fields)` `withDeleted()` | a query; each returns a new query |
@@ -722,6 +722,136 @@ await db.as({ tenant: 't1' }).graph.find({ labels: 'Invoice' });   // t1's invoi
 Policies also apply to plain `db.graph` (with `ctx` undefined), as SQL policies do. Once any label has a policy, the graph's tables are closed to SQL (the record table shows only rows the label policies allow).
 
 The graph lives in five internal tables (`_antopus_graph_records`, `_edges`, `_props`, `_values`, `_stats`), so it is part of transactions (`db.transaction(...)` can mix SQL, documents and graph writes), the log, encryption, several processes sharing one file, and `Antopus.compact`.
+
+---
+
+## AI
+
+Embeddings, semantic and hybrid search, questions in plain language (`db.ask`), and an MCP server for Claude Code, Cursor, VS Code and Claude Desktop. Any AI API or any local model works: the adapters are plain `fetch` (still zero dependencies), and any function of the same shape can take their place. Nothing of this is loaded until it is used.
+
+```typescript
+import { antopus, embedders, chatModels } from '@bigsur/antopus';
+
+const db = antopus('./shop.arifdb', {
+  Product: { name: 'string search', description: 'text embed', price: 'float' },
+}, {
+  ai: {
+    embed: embedders.ollama({ model: 'nomic-embed-text' }),       // local; or openai, gemini, voyage, cohere, openaiCompatible ...
+    chat: chatModels.deepseek({ apiKey: process.env.DEEPSEEK_API_KEY }),
+  },
+});
+
+await db.product.add({ name: 'Trail runner', description: 'Light shoe for muddy mountain paths', price: 120 });
+await db.product.search('something for hiking in the rain');                 // hybrid: words + meaning
+await db.product.search('waterproof boots', { mode: 'semantic', where: { price: { lt: 150 } } });
+const { answer, steps } = await db.ask('Which products cost less than 150?');
+```
+
+### Embedders
+
+`ai.embed` turns texts into vectors. Without it, `embedders.basic()` is used: built in and offline, it hashes words and character 3-grams into 256 numbers. Be clear about what that gives: **it matches similar wording, not meaning** ("car" finds "cars" and "racing car", not "automobile"). For meaning, configure a model:
+
+| Embedder | Where | Default model |
+|---|---|---|
+| `embedders.basic()` | built in, offline (default) | `basic:v1:256` |
+| `embedders.ollama({ model?, baseUrl? })` | local Ollama, `POST /api/embed` | `nomic-embed-text` |
+| `embedders.openaiCompatible({ baseUrl, model, apiKey?, dims? })` | any OpenAI-style `/embeddings`: LM Studio (`http://localhost:1234/v1`), llama.cpp server (`http://localhost:8080/v1`), vLLM, LocalAI, Together, Mistral, ... | — |
+| `embedders.openai({ apiKey?, model?, dims? })` | OpenAI (`OPENAI_API_KEY`) | `text-embedding-3-small` |
+| `embedders.gemini({ apiKey?, model? })` | Google (`GEMINI_API_KEY`, sent in a header) | `text-embedding-004` |
+| `embedders.voyage({ apiKey?, model? })` | Voyage AI (`VOYAGE_API_KEY`) | `voyage-3.5` |
+| `embedders.cohere({ apiKey?, model? })` | Cohere v2 (`COHERE_API_KEY`) | `embed-v4.0` |
+| your function | anything | `Object.assign(async texts => vectors, { model: 'mine', dims: 384 })` |
+
+DeepSeek has no embeddings endpoint: use it for chat and pair it with any embedder above. Every remote adapter sends texts in batches, times out (`timeoutMs`), retries 429 and 5xx with backoff (`retries`, `backoffMs`, honouring `Retry-After`), and never puts the API key in an error message.
+
+### Automatic embedding
+
+Fields marked `embed` (and graph properties given to `db.graph.indexProperty`) get their vectors on every write, by these rules:
+
+- The embedding call happens **before** the write transaction takes the lock; the row and its vector are then saved together. No network call is ever made while the write lock is held.
+- If embedding fails, **the write is not lost**: the row is saved and marked pending (in a table, so the mark survives a restart). A background job (timers that never keep the process alive, backoff from 1 s to 5 min: `ai.retry`) embeds pending rows later; `await db.ai.reindex()` does it at once. Rows written through SQL, or inside a `db.$tx` you opened (the lock is held there), are handled the same way: saved pending, embedded right after.
+- Every vector index records the model and the vector length. Opened with another embedder, semantic search on it fails with a clear `MODEL_MISMATCH` error and new rows only queue, until `db.ai.reindex()` embeds everything again with the new model. Plain writes keep working.
+- `ai.cache: true` keeps the vectors of texts already embedded in `_antopus_embed_cache` (keyed by SHA-256 of model + text), so the same text is never paid for twice.
+- An `encrypted` field cannot be `embed` (refused when the schema is read): an embedding is a readable summary of the text. Password and encrypted values are never sent to any provider. Note that the text of `embed` fields **is** sent to the embedder you configure: with a hosted provider it leaves the machine; `basic()` and local servers keep it here.
+
+```typescript
+await db.ai.status();    // { embedder, chat, indexes: [{ name, model, dims, vectors, pending, blocked, approximate }], pending, lastError }
+await db.ai.reindex();   // embed pending rows now; rebuild indexes made with another model
+await db.ai.embed(['some text']);   // vectors from the configured embedder
+```
+
+### Hybrid search
+
+`db.<model>.search(text, { mode })` ranks by words (BM25 over `search` fields), by meaning (nearest vectors of `embed` fields), or both (`'hybrid'`, the default for models with `embed` fields), fused with reciprocal rank fusion; every hit has `_score` (cosine similarity in `'semantic'` mode, the RRF score in `'hybrid'`). `where`, row-level security, soft deletes and paging apply in every mode: with a filter, the nearest vectors are looked for among the matching rows only.
+
+The graph works the same way:
+
+```typescript
+await db.graph.indexProperty('bio');                       // all labels; or { label: 'Person' }. Safe on every start
+await db.graph.search({ query: 'builds engines', labels: 'Person', where: { city: 'London' }, limit: 5 });
+```
+
+Up to 10 000 vectors per index, search compares every vector (an 8-bit scan picks candidates, the exact values decide). Above that, an **HNSW** graph is used (approximate; recall ≥ 0.9 in the tests, 0.99 on random data). The graph is kept in tables of the database, so it is transactional, encrypted with the database and recovered after a crash; inserts and deletes update it incrementally. Tune with `ai.hnsw: { threshold, m, efConstruction, efSearch }`, turn it off with `ai.hnsw: false`, or pass `exact: true` to one search.
+
+### Ask
+
+```typescript
+const db = antopus('./app.arifdb', schema, { ai: { chat: chatModels.ollama({ model: 'qwen3' }) } });
+const { answer, steps } = await db.ask('Who wrote the most posts last month?');
+await db.as({ tenant: 't1' }).ask('How many open invoices do I have?');        // every tool runs as that tenant
+await db.ask('Add a note "call Bob"', { write: true, maxSteps: 4, timeoutMs: 30_000 });
+```
+
+`db.ask` runs a tool-calling loop: the chat model reads the schema, looks things up with tools, and answers. It returns `{ answer, steps }` (every tool call, its arguments and result), plus `stopped: 'maxSteps' | 'timeout'` when it ended without an answer.
+
+| Chat model | Where | Default model |
+|---|---|---|
+| `chatModels.deepseek({ apiKey? })` | `https://api.deepseek.com` (`DEEPSEEK_API_KEY`), tool calling | `deepseek-flash` (`deepseek-v4-pro` also available) |
+| `chatModels.openai({ apiKey?, model? })` | OpenAI (`OPENAI_API_KEY`) | `gpt-4o-mini` |
+| `chatModels.anthropic({ apiKey?, model? })` | Anthropic Messages API (`ANTHROPIC_API_KEY`) | `claude-opus-5-5` |
+| `chatModels.gemini({ apiKey?, model? })` | Google (`GEMINI_API_KEY`) | `gemini-2.5-flash` |
+| `chatModels.ollama({ model?, baseUrl? })` | local Ollama `/api/chat` | `llama3.1` |
+| `chatModels.openaiCompatible({ baseUrl, model, apiKey? })` | LM Studio, llama.cpp, vLLM, Groq, Together, OpenRouter, ... | — |
+| your function | anything | `async ({ messages, tools }) => ({ content?, toolCalls? })` |
+
+The tools (the same set the MCP server offers): `describe_schema`, `find`, `get`, `search`, `sql_query`, `graph_find`, `graph_neighbours`; with `write: true` also `add`, `set`, `remove`, `graph_push`, `graph_link`. `db.ai.tools(opts)` gives you the set for your own agent loop. What they guarantee, whatever the model asks:
+
+- they run with the caller's row-level security context (`db.as(ctx).ask`);
+- encrypted fields and password hashes are never returned, filtered on, sorted on or written; internal tables are out of reach;
+- `sql_query` is parsed and only `SELECT`, `WITH ... SELECT` and `EXPLAIN` run; anything that writes, anywhere in the statement, is refused;
+- graph tools stay inside `labels` when a scope is given;
+- arguments with `__proto__`, `constructor` or `prototype` keys, or too large or too deep, are refused;
+- each result is capped (50 rows and 64 KiB by default: `maxRows`, `maxBytes`);
+- the loop is bounded: `maxSteps` model turns (default 8), 8 tool calls per turn, and a total time budget (`timeoutMs`, default 120 s).
+
+Tool results are sent to the chat model you configure; with a hosted model they leave the machine.
+
+### MCP server
+
+```bash
+npx antopus mcp ./app.arifdb                 # stdio, read-only
+npx antopus mcp ./app.arifdb --write         # also the write tools
+npx antopus mcp ./app.arifdb --labels Person,Company --context '{"tenant":1}'
+npx antopus mcp ./app.arifdb --http --port 7777 --token "$ANTOPUS_MCP_TOKEN"   # POST http://127.0.0.1:7777/mcp
+npx antopus mcp --install ./app.arifdb       # register with Claude Code, Cursor, VS Code and Claude Desktop
+```
+
+Or let the app register itself while you develop: `antopus('./app.arifdb', schema, { mcp: true })` (or `'write'`) merges an `antopus` entry into `.mcp.json` (Claude Code), `.cursor/mcp.json` (Cursor) and `.vscode/mcp.json` (VS Code) in the project root (the nearest folder with a `package.json`). Other servers in those files are kept, nothing changes when the entry is already there, files that are not plain JSON (comments) are left alone with a warning, and nothing is written when `NODE_ENV=production`. `--install` also writes Claude Desktop's `claude_desktop_config.json` (macOS `~/Library/Application Support/Claude/`, Windows `%APPDATA%\Claude\`, Linux `~/.config/Claude/`), if the app is installed.
+
+```json
+{ "mcpServers": { "antopus": { "command": "npx", "args": ["antopus", "mcp", "app.arifdb"] } } }
+```
+
+The server speaks MCP (JSON-RPC 2.0, protocol `2025-06-18`; older clients get their version): `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list` and `resources/read` (the schema as `antopus://schema`). Over stdio, stdout carries protocol messages only. Safety: read-only unless `--write`; it refuses to start when `NODE_ENV=production` unless `--allow-production`; the HTTP transport needs a token of 16+ characters (compared in constant time), binds `127.0.0.1` unless `--host` says otherwise, refuses requests from foreign browser origins and caps bodies at 1 MiB. An encrypted database needs its key: set `ANTOPUS_KEY` in the client's environment (or `--key`); keys are never written to config files.
+
+### Limits
+
+- `basic()` matches wording, not meaning. Use a real embedding model for meaning.
+- Vectors are compared by cosine similarity. Up to the threshold every vector is scanned; HNSW above it is approximate (`exact: true` to compare all).
+- One vector per field: long texts are embedded whole (split them into records yourself if they exceed the model's input size).
+- Fields written by the builder API (`db.orm`) and through SQL get vectors through the pending path (shortly after the write), not in the same transaction.
+- When an embedding model changes, `reindex()` re-embeds everything, which costs a call per row with a hosted provider.
+- The MCP HTTP transport answers with JSON only (no server-sent events, no server-initiated messages).
 
 ---
 

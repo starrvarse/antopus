@@ -177,6 +177,12 @@ export interface GraphHook {
   changed?(change: GraphChange): Promise<void>;
 }
 
+/** @internal What the graph uses of the AI layer (loaded on demand) */
+export interface GraphAi {
+  indexProperty(name: string, opts: { label?: string }): Promise<{ name: string; created: boolean }>;
+  graphSearch(graph: any, query: any): Promise<any[]>;
+}
+
 const SEP = '\u0000';
 
 /** Key of an entry in the value table */
@@ -201,6 +207,8 @@ export class GraphStore {
   readonly policies = new RLSEngine();
   private mirrored = false;
   readonly hooks = new Set<GraphHook>();
+  /** @internal Loads the AI layer (indexProperty, search); set by the database */
+  aiLoader: (() => Promise<GraphAi>) | null = null;
 
   // Properties by (label, name, type) and by id. Rows of the property table are never deleted
   // and ids only grow, so the cache only has to read rows past the highest id it knows; after a

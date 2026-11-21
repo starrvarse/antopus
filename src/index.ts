@@ -34,6 +34,12 @@ import { VERSION } from './version.js';
 import { SearchEngine } from './search/engine.js';
 import { Graph } from './graph/graph.js';
 import { GraphStore } from './graph/store.js';
+// Types only: the AI engine, tools and MCP server are loaded on demand with import()
+import type { AiEngine, AiOptions, AiStatus } from './ai/engine.js';
+import type { AskOptions, AskResult } from './ai/ask.js';
+import type { SimpleBridge, ToolOptions, ToolSet } from './ai/tools.js';
+import type { EmbedKind } from './ai/embedders.js';
+import { AiError } from './ai/errors.js';
 
 export interface AntopusOptions {
   /**
@@ -98,6 +104,28 @@ export interface AntopusOptions {
    * never anything about tables, so the cache needs no care when the schema changes.
    */
   statementCacheSize?: number;
+  /**
+   * The AI layer (see README, "AI"): `embed` turns texts into vectors (default: the built-in,
+   * offline embedders.basic()), `chat` answers db.ask() (any provider, or a local model),
+   * `cache` keeps embeddings of texts already seen, `hnsw` tunes approximate vector search.
+   * Nothing here is loaded until a feature needs it.
+   */
+  ai?: AiOptions;
+}
+
+/** db.ai: the AI layer's maintenance and building blocks */
+export interface AiApi {
+  /**
+   * Embed every pending row now, and rebuild indexes made with another embedding model.
+   * `{ index }` limits it to one index; `{ all: true }` re-embeds everything.
+   */
+  reindex(opts?: { index?: string; all?: boolean }): Promise<{ indexes: number; embedded: number; pending: number }>;
+  /** Vector indexes, their model, size and pending rows, and the configured embedder and chat model */
+  status(): Promise<AiStatus>;
+  /** Vectors for texts, with the configured embedder */
+  embed(texts: string[], opts?: { kind?: EmbedKind }): Promise<number[][]>;
+  /** The tool set db.ask() and the MCP server use, for your own agent loop */
+  tools(opts?: ToolOptions): Promise<ToolSet>;
 }
 
 /** Statements longer than this are parsed every time rather than kept (bounds the cache's memory) */
@@ -177,6 +205,10 @@ export class Antopus {
   private statements = new Map<string, ASTStatement>();
   private statementCacheSize: number;
   private fieldKeysPromise: Promise<FieldKeys> | null = null;
+  private aiOptions: AiOptions | undefined;
+  private aiPromise: Promise<AiEngine> | null = null;
+  /** Run after a rollback and when another process changed the file (AI layer caches) */
+  private resetHooks: (() => void)[] = [];
   public readonly path: string;
   public readonly initPromise: Promise<void>;
   /** Blob storage: buckets of files with content type and size */
@@ -194,6 +226,10 @@ export class Antopus {
     let key: ParsedKey | null = !inMemory && opts.encryptionKey !== undefined ? parseKey(opts.encryptionKey, 'encryptionKey') : null;
     if (opts.fieldKey !== undefined) parseKey(opts.fieldKey, 'fieldKey');
     this.fieldKeyOption = opts.fieldKey;
+    if (opts.ai !== undefined && (opts.ai === null || typeof opts.ai !== 'object' || Array.isArray(opts.ai))) {
+      throw new AiError('VALIDATION', 'The ai option must be an object: { embed?, chat?, cache?, hnsw? }');
+    }
+    this.aiOptions = opts.ai;
     const cacheSize = opts.statementCacheSize ?? 500;
     if (!Number.isInteger(cacheSize) || cacheSize < 0) throw new Error(`statementCacheSize must be a whole number that is not negative, got ${cacheSize}`);
     this.statementCacheSize = cacheSize;
@@ -265,6 +301,10 @@ export class Antopus {
       },
     });
     this.graph = new Graph(graphStore);
+    graphStore.aiLoader = () => this.aiEngine();
+    txm.onRollback(async () => {
+      for (const hook of this.resetHooks) hook();
+    });
     // Property ids cached by the graph may belong to the rolled-back transaction
     txm.onRollback(async () => graphStore.reset());
     // The record of the field key may have been part of what was rolled back: look again next time
@@ -287,6 +327,9 @@ export class Antopus {
           await storageEngine.maintain();
         });
         await search.init();
+        // Vector indexes recorded in the file are followed from the start, so no write (SQL,
+        // graph) slips past them before the app's schema is loaded
+        if (catalog.getTable('_antopus_vectors')) await this.loadAi();
       } catch (err) {
         this.initFailed = true;
         throw err;
@@ -652,6 +695,7 @@ export class Antopus {
     await this.bpm.invalidate(changes === 'reset' || changes === null ? null : changes);
     await this.catalog.reload();
     await this.search.reload();
+    for (const hook of this.resetHooks) hook();
     this.reloadAll = false;
   }
 
@@ -887,7 +931,85 @@ export class Antopus {
       transaction: fn => this.transaction(fn),
       hasSelectPolicy: table => (this.rls.listPolicies(table)[0]?.policies ?? []).some(p => p.actions.includes('SELECT')),
       fieldKeys: () => this.fieldKeys(),
+      ai: () => this.aiEngine(),
     };
+  }
+
+  // ---------- AI ----------
+
+  /** The AI engine, made (and its module loaded) on first use */
+  private loadAi(): Promise<AiEngine> {
+    if (!this.aiPromise) {
+      const promise = import('./ai/engine.js').then(async m => {
+        const engine = new m.AiEngine(
+          {
+            catalog: this.catalog,
+            executor: this.executor,
+            search: this.search,
+            graph: this.graph,
+            transaction: fn => this.transaction(fn),
+            read: async fn => {
+              await this.sync();
+              return this.consistentRead(fn);
+            },
+            inTransaction: () => this.txm.current() !== null,
+            isClosed: () => this.closed,
+            onReset: fn => this.resetHooks.push(fn),
+          },
+          this.aiOptions
+        );
+        await engine.start();
+        return engine;
+      });
+      this.aiPromise = promise;
+      promise.catch(() => {
+        if (this.aiPromise === promise) this.aiPromise = null;
+      });
+    }
+    return this.aiPromise;
+  }
+
+  /** @internal The AI engine (waits for the database to open) */
+  async aiEngine(): Promise<AiEngine> {
+    await this.initPromise;
+    if (this.closed) throw new Error('The database is closed');
+    return this.loadAi();
+  }
+
+  /** The AI layer: reindex(), status(), embed(), tools() (see AiApi) */
+  get ai(): AiApi {
+    return {
+      reindex: opts => this.aiEngine().then(e => e.reindex(opts)),
+      status: () => this.aiEngine().then(e => e.status()),
+      embed: (texts, opts) => this.aiEngine().then(e => e.embedder(texts, opts)),
+      tools: opts => this.toolsFor(opts ?? {}, null),
+    };
+  }
+
+  /** @internal */
+  async toolsFor(opts: ToolOptions, bridge: SimpleBridge | null): Promise<ToolSet> {
+    await this.initPromise;
+    const { createTools } = await import('./ai/tools.js');
+    return createTools(this, opts, bridge);
+  }
+
+  /**
+   * Ask a question about the data in plain language: the configured chat model (ai.chat) looks
+   * things up with read-only tools (or, with { write: true }, may also change data), and answers.
+   * Returns the answer and every tool call it made. Bounded by maxSteps (default 8) and
+   * timeoutMs (default 120 000).
+   */
+  ask(question: string, opts: AskOptions & { context?: unknown } = {}): Promise<AskResult> {
+    return this.askWith(question, opts, opts.context, null);
+  }
+
+  /** @internal */
+  async askWith(question: string, opts: AskOptions, context: unknown, bridge: SimpleBridge | null): Promise<AskResult> {
+    const engine = await this.aiEngine();
+    if (!engine.chat) throw new AiError('NO_CHAT_MODEL', 'db.ask needs a chat model: pass ai: { chat: chatModels.deepseek({ apiKey }) } (or openai, anthropic, gemini, ollama, openaiCompatible, or your own function)');
+    const tools = await this.toolsFor({ context, write: opts.write === true, labels: opts.labels ?? null, maxRows: opts.maxRows, maxBytes: opts.maxBytes }, bridge);
+    const { runAsk } = await import('./ai/ask.js');
+    return runAsk(engine.chat, tools, question, opts);
   }
 
   /** Whether the caller is inside a transaction */
@@ -1100,6 +1222,7 @@ export class Antopus {
       return;
     }
     await this.storage.idle();
+    if (this.aiPromise) await (await this.aiPromise.catch(() => null))?.stop();
     // A transaction left open with BEGIN is rolled back, like any database connection closing
     if (this.txm.inExplicitTransaction) await this.txm.rollback();
     this.closed = true;
@@ -1136,10 +1259,36 @@ export class Antopus {
  * @param schema models: fields as schema strings ('string unique', 'User', 'Post[]' ...) or t.* fields
  * @param options the same options as new Antopus() (encryption, synchronous ...), without path
  */
-export function antopus<const S extends SimpleSchema = {}>(path?: string, schema?: S & CheckSchema<S>, options: Omit<AntopusOptions, 'path'> = {}): SimpleDb<S> {
+export function antopus<const S extends SimpleSchema = {}>(path?: string, schema?: S & CheckSchema<S>, options: SimpleOptions = {}): SimpleDb<S> {
   if (path !== undefined && typeof path !== 'string') throw new TypeError('antopus(path, schema, options): path must be a string (or left out for the default file)');
-  const db = new Antopus({ ...options, ...(path !== undefined ? { path } : {}) });
+  const { mcp, ...rest } = options;
+  if (mcp !== undefined && mcp !== true && mcp !== false && mcp !== 'write') throw new TypeError(`antopus(): the mcp option is true, false or 'write', got ${JSON.stringify(mcp)}`);
+  const db = new Antopus({ ...rest, ...(path !== undefined ? { path } : {}) });
+  if (mcp) registerMcp(db, mcp === 'write');
   return createSimpleDb(db, db.ormHost(), schema) as SimpleDb<S>;
+}
+
+/** Options of antopus(): those of new Antopus() without path, plus mcp */
+export interface SimpleOptions extends Omit<AntopusOptions, 'path'> {
+  /**
+   * Register this database as an MCP server with Claude Code, Cursor and VS Code: their config
+   * files (.mcp.json, .cursor/mcp.json, .vscode/mcp.json) in the project root (the nearest
+   * folder with a package.json) get an "antopus" entry; other servers there are kept. Does
+   * nothing when NODE_ENV=production. 'write' lets the tools change data. No key is ever
+   * written to those files.
+   */
+  mcp?: boolean | 'write';
+}
+
+/** Write the MCP config files in the background; a failure is a warning, never an error of the database */
+function registerMcp(db: Antopus, write: boolean): void {
+  if (process.env.NODE_ENV === 'production' || db.path === ':memory:') return;
+  import('./ai/mcp-config.js')
+    .then(m => m.installMcpConfig({ dbPath: db.path, write }))
+    .then(results => {
+      for (const r of results) if (r.status === 'skipped' && r.file) process.emitWarning(`Antopus MCP: ${r.file} was not changed: ${r.reason}`, { type: 'AntopusWarning', code: 'ANTOPUS_MCP_CONFIG' });
+    })
+    .catch(err => process.emitWarning(`Antopus MCP: could not write the MCP config files: ${(err as Error).message}`, { type: 'AntopusWarning', code: 'ANTOPUS_MCP_CONFIG' }));
 }
 
 /**
@@ -1207,6 +1356,11 @@ export class ScopedDB {
   get graph(): Graph {
     return this.db.graph.as(this.context);
   }
+
+  /** db.ask() with every tool running under this context */
+  ask(question: string, opts: AskOptions = {}): Promise<AskResult> {
+    return this.db.askWith(question, opts, this.context, null);
+  }
 }
 
 export * from './storage/constants.js';
@@ -1253,5 +1407,15 @@ export type {
 export { GraphError } from './graph/values.js';
 export type { GraphErrorCode, GraphScalar } from './graph/values.js';
 export { GRAPH_TABLE_PREFIX } from './graph/store.js';
+export { embedders } from './ai/embedders.js';
+export { chatModels } from './ai/chat.js';
+export { AiError } from './ai/errors.js';
+export type { Embedder, EmbedderInput, EmbedKind } from './ai/embedders.js';
+export type { ChatModel, ChatMessage, ChatReply, ChatRequest, ToolCall, ToolSpec } from './ai/chat.js';
+export type { AiErrorCode } from './ai/errors.js';
+export type { HttpOptions } from './ai/http.js';
+export type { AiOptions, AiStatus, IndexStatus, GraphSearchQuery } from './ai/engine.js';
+export type { AskOptions, AskResult, AskStep } from './ai/ask.js';
+export type { ToolOptions, ToolResult, ToolSet } from './ai/tools.js';
 export { parseGeoPoint, haversine, geohashEncode, geohashDecode } from './search/geo.js';
 export type { GeoPoint } from './search/geo.js';

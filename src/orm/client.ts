@@ -33,6 +33,8 @@ export interface OrmHost {
   hasSelectPolicy(table: string): boolean;
   /** Keys for encrypted fields (found or made on first use) */
   fieldKeys(): Promise<FieldKeys>;
+  /** The AI layer, for fields marked embed (loaded on demand) */
+  ai?(): Promise<{ defineOrmIndex(spec: { table: string; field: string; pk: string; pkNumeric: boolean }): Promise<void> }>;
 }
 
 type RawRow = Record<string, any>;
@@ -163,6 +165,9 @@ function analyze(schema: SchemaDef, options: Record<string, ModelOptions> = {}):
         }
         if (f.kind === 'password' && (f.unique || f.index || f.search || f.hasDefault || f.encrypted)) {
           throw new OrmError('SCHEMA', `${name}.${key} is a password: it cannot be unique, indexed, searchable, encrypted or have a default (only its hash is stored)`);
+        }
+        if (f.encrypted && f.embed) {
+          throw new OrmError('SCHEMA', `${name}.${key} is encrypted and cannot be embedded: an embedding is a readable summary of the text, so it would leak what the encryption hides`);
         }
         if (f.encrypted) {
           // Ciphertext is different for every write: an index or a search index over it would
@@ -529,6 +534,14 @@ export class OrmEngine {
         mappings[f.name] = f.search.type === 'keyword' ? { type: 'keyword' } : { type: 'text', keyword: true, ...(f.search.analyzer ? { analyzer: f.search.analyzer } : {}) };
       }
       await this.host.search.defineIndex(meta.searchIndex, { source: { table: meta.table }, fields: Object.keys(mappings), mappings, dynamic: false });
+    }
+
+    // Vector indexes of fields marked embed (the AI layer keeps them in step with the rows)
+    const embedded = [...this.models.values()].flatMap(meta => [...meta.fields.values()].filter(f => f.embed).map(f => ({ meta, f })));
+    if (embedded.length) {
+      if (!this.host.ai) throw new OrmError('SCHEMA', `${embedded[0].meta.name}.${embedded[0].f.name} is marked embed, but this database has no AI layer`);
+      const ai = await this.host.ai();
+      for (const { meta, f } of embedded) await ai.defineOrmIndex({ table: meta.table, field: f.name, pk: meta.pk, pkNumeric: meta.pkKind === 'id' });
     }
   }
 

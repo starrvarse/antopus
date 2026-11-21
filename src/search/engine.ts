@@ -2145,8 +2145,9 @@ function sumScores(lists: Scores[]): Scores {
 /**
  * Reciprocal rank fusion: score = sum of 1 / (rank_constant + rank) over the lists a document
  * appears in. Robust when the lists' scores are on different scales (BM25 vs similarity).
+ * @internal Also used by the AI layer's hybrid search (BM25 + vectors).
  */
-function reciprocalRankFusion(lists: Scores[], opts: { rank_constant?: number; rank_window_size?: number }): Scores {
+export function reciprocalRankFusion(lists: Map<string, number>[], opts: { rank_constant?: number; rank_window_size?: number }): Map<string, number> {
   const constant = opts.rank_constant ?? 60;
   const window = opts.rank_window_size ?? 100;
   const out: Scores = new Map();

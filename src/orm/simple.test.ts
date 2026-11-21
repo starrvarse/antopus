@@ -249,13 +249,15 @@ describe('Simple API: methods', () => {
     await db.close();
   });
 
-  test('search ranks by text; filters and with apply; semantic modes wait for an embedder', async () => {
+  test('search ranks by text; filters and with apply; semantic modes need embed fields', async () => {
     const { db } = await seed();
     const hits = await db.post.search('engines', { with: ['author'] });
     assert.deepStrictEqual(hits.map(h => [h.title, h.author.email]), [['Engines', 'ada@x.io']]);
     assert.ok(hits[0]._score > 0);
     assert.deepStrictEqual(await db.post.search('engines', { where: { published: false } }), []);
-    await rejects(db.post.search('x', { mode: 'semantic' as any }), 'VALIDATION', 'needs an embedder');
+    // Step 6: semantic and hybrid modes work (embed fields, built-in embedder); unknown modes and models without embed fields are refused
+    await rejects(db.post.search('x', { mode: 'bogus' as any }), 'VALIDATION', "mode must be 'hybrid', 'semantic' or 'text'");
+    await rejects(db.tag.search('x', { mode: 'semantic' }), 'VALIDATION', 'needs fields marked embed');
     await rejects(db.tag.search('x'), 'VALIDATION', 'no searchable fields');
     await db.close();
   });

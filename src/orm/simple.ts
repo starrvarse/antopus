@@ -12,6 +12,9 @@ import type { QueryResult } from '../engine/executor.js';
 import type { BlobStorage } from '../blob/storage.js';
 import type { SearchEngine } from '../search/engine.js';
 import type { Graph } from '../graph/graph.js';
+import type { AiApi } from '../index.js';
+import type { AskOptions, AskResult } from '../ai/ask.js';
+import type { ModelInfo, SimpleBridge } from '../ai/tools.js';
 import { SYSTEM_CONTEXT } from '../rls/rls.js';
 import { ModelClient, OrmEngine, OrmError, SHOW_HIDDEN, type ModelMeta, type OrmHost, type RelationMeta } from './client.js';
 import { clientNames, parseSimpleSchema, type SimpleModelInfo } from './simple-schema.js';
@@ -73,6 +76,51 @@ class Core {
     ready.catch(() => {});
     this.ready = ready;
     this.models = models;
+    for (const meta of this.engine?.models.values() ?? []) {
+      const fields = [...meta.fields.values()].filter(f => f.embed).map(f => f.name);
+      if (fields.length) this.embedFields.set(meta.name, fields);
+    }
+  }
+
+  /** Fields marked embed, by model */
+  readonly embedFields = new Map<string, string[]>();
+
+  /**
+   * Embed the texts a write is about to store, before its transaction takes the lock (see the
+   * AI layer). Returns a function to call once the write is done. Inside a transaction the app
+   * opened (the lock is held already) nothing is embedded here: the rows are saved pending and
+   * embedded right after, in the background.
+   */
+  async prepare(model: string, values: unknown[]): Promise<() => void> {
+    if (this.embedFields.size === 0 || !this.engine || this.db.inTransaction) return () => {};
+    const texts = new Set<string>();
+    const walk = (name: string, value: unknown, depth: number) => {
+      if (depth > 8 || texts.size > 10_000 || !isPlainObject(value)) return;
+      const meta = this.engine!.models.get(name);
+      if (!meta) return;
+      for (const f of this.embedFields.get(name) ?? []) if (typeof value[f] === 'string') texts.add(value[f]);
+      for (const [k, v] of Object.entries(value)) {
+        const rel = meta.relations.get(k);
+        if (!rel) continue;
+        for (const item of Array.isArray(v) ? v : isPlainObject(v) && (v.add !== undefined || v.remove !== undefined) ? [].concat(v.add ?? []) : [v]) walk(rel.target, item, depth + 1);
+      }
+    };
+    for (const v of values) walk(model, v, 0);
+    if (texts.size === 0) return () => {};
+    const ai = await this.db.aiEngine();
+    return ai.prepareTexts(texts);
+  }
+
+  /** What the AI tools need to use the models */
+  bridge(): SimpleBridge {
+    const models: ModelInfo[] = [...(this.engine?.models.values() ?? [])].map(meta => ({
+      name: meta.name,
+      table: meta.table,
+      pk: meta.pk,
+      fields: [...meta.fields.values()].map(f => ({ name: f.name, kind: f.kind, optional: f.optional, secret: !!f.encrypted || f.kind === 'password', embed: f.embed === true, search: !!f.search })),
+      relations: [...meta.relations.values()].map(r => ({ name: r.name, kind: r.kind, target: r.target })),
+    }));
+    return { models, client: ctx => createSimpleClient(this, ctx) };
   }
 }
 
@@ -494,9 +542,14 @@ class SimpleModelImpl {
     return fn();
   }
 
-  private async write<T>(fn: () => Promise<T>): Promise<T> {
+  private async write<T>(fn: () => Promise<T>, values?: unknown[]): Promise<T> {
     await this.core.ready;
-    return this.core.db.transaction(fn);
+    const release = values ? await this.core.prepare(this.name, values) : null;
+    try {
+      return await this.core.db.transaction(fn);
+    } finally {
+      release?.();
+    }
   }
 
   /** The builder API's client for this model (search and password checks are shared from there) */
@@ -594,7 +647,7 @@ class SimpleModelImpl {
       const changes = await this.tr.update(this.meta, data);
       for (const row of rows) await this.engine.updateRecord(this.meta, row, changes, this.ctx);
       return rows.length;
-    });
+    }, [data]);
   }
 
   runRemove(state: QueryState, opts?: { hard?: boolean }): Promise<number> {
@@ -614,7 +667,7 @@ class SimpleModelImpl {
   // ---- Methods
 
   add(data: unknown): Promise<any> {
-    return this.write(async () => this.one(await this.engine.createRecord(this.meta, await this.tr.create(this.meta, data), this.ctx)));
+    return this.write(async () => this.one(await this.engine.createRecord(this.meta, await this.tr.create(this.meta, data), this.ctx)), [data]);
   }
 
   addMany(list: unknown): Promise<any[]> {
@@ -629,7 +682,7 @@ class SimpleModelImpl {
       const shaped = await this.engine.shape(meta, rows, {}, this.ctx);
       const byPk = new Map(rows.map((r, i) => [r[meta.pk], shaped[i]]));
       return pks.map(pk => byPk.get(pk) ?? null);
-    });
+    }, Array.isArray(list) ? list : undefined);
   }
 
   get(idOrUnique: unknown, opts: { with?: string[]; select?: string[]; withDeleted?: boolean } = {}): Promise<any> {
@@ -673,7 +726,7 @@ class SimpleModelImpl {
       const row = await this.locate(target);
       await this.engine.updateRecord(this.meta, row, await this.tr.update(this.meta, data), this.ctx);
       return this.one(row[this.meta.pk]);
-    });
+    }, [data]);
   }
 
   remove(target: unknown, opts?: { hard?: boolean }): Promise<any> {
@@ -730,15 +783,21 @@ class SimpleModelImpl {
       }
       if (!isPlainObject(data)) throw new OrmError('VALIDATION', `${meta.name}: the data must be an object`);
       return this.one(await this.engine.createRecord(meta, await this.tr.create(meta, { ...where, ...data }), this.ctx));
-    });
+    }, [isPlainObject(unique) && isPlainObject(data) ? { ...unique, ...data } : data]);
   }
 
-  search(text: string, opts: { where?: unknown; limit?: number; skip?: number; with?: string[]; mode?: string } = {}): Promise<any[]> {
+  search(text: string, opts: { where?: unknown; limit?: number; skip?: number; with?: string[]; mode?: string; exact?: boolean } = {}): Promise<any[]> {
     return this.read(async () => {
-      if (opts.mode !== undefined && opts.mode !== 'text') {
-        throw new OrmError('VALIDATION', `${this.name}.search: mode "${opts.mode}" needs an embedder (the ai option), which this version does not have yet; use mode 'text'`);
+      if (opts.mode !== undefined && opts.mode !== 'text' && opts.mode !== 'semantic' && opts.mode !== 'hybrid') {
+        throw new OrmError('VALIDATION', `${this.name}.search: mode must be 'hybrid', 'semantic' or 'text', got ${show(opts.mode)}`);
       }
       if (typeof text !== 'string') throw new OrmError('VALIDATION', `${this.name}.search takes the text to look for`);
+      const embedded = this.core.embedFields.get(this.name) ?? [];
+      const mode = opts.mode ?? (embedded.length ? 'hybrid' : 'text');
+      if (mode !== 'text') {
+        if (!embedded.length) throw new OrmError('VALIDATION', `${this.name}.search: mode '${mode}' needs fields marked embed ('text embed'); ${this.name} has none`);
+        return this.semanticSearch(text, mode, embedded, opts);
+      }
       return this.builder().search(text, {
         where: this.whereOf({ filters: opts.where === undefined ? [] : [opts.where] }),
         ...(opts.limit !== undefined ? { take: count('limit', opts.limit) } : {}),
@@ -746,6 +805,30 @@ class SimpleModelImpl {
         ...this.shapeOf({ with: opts.with ?? [] }),
       } as any);
     });
+  }
+
+  /** Hybrid / semantic search: rank with the AI layer, then load, filter (and RLS) and shape through the ORM */
+  private async semanticSearch(text: string, mode: 'semantic' | 'hybrid', fields: string[], opts: { where?: unknown; limit?: number; skip?: number; with?: string[]; exact?: boolean }): Promise<any[]> {
+    if (!text.trim()) return [];
+    const meta = this.meta;
+    const take = opts.limit !== undefined ? count('limit', opts.limit) : 10;
+    const skip = opts.skip !== undefined ? count('skip', opts.skip) : 0;
+    const shape = this.shapeOf({ with: opts.with ?? [] });
+    const where = this.whereOf({ filters: opts.where === undefined ? [] : [opts.where] });
+    const filtered = opts.where !== undefined || this.core.host.hasSelectPolicy(meta.table) || meta.softDelete !== null || meta.ttl !== null;
+    // With a filter, the candidates are the matching rows: nothing that matches is crowded out
+    const allowed = filtered ? new Set((await this.engine.queryRows(meta, where, this.ctx)).map(r => String(r[meta.pk]))) : undefined;
+    if (allowed && allowed.size === 0) return [];
+    const ai = await this.core.db.aiEngine();
+    const ranked = await ai.rankOrm({ table: meta.table, fields, textIndex: meta.searchIndex, text, mode, window: Math.max(100, (skip + take) * 5), allowed, exact: opts.exact === true });
+    const page = ranked.slice(skip, skip + take);
+    if (page.length === 0) return [];
+    const ids = page.map(h => (meta.pkKind === 'id' ? Number(h.id) : h.id));
+    const rows = await this.engine.queryRows(meta, { AND: [{ [meta.pk]: { in: ids } }, where] }, this.ctx);
+    const byId = new Map(rows.map(r => [String(r[meta.pk]), r]));
+    const ordered = page.filter(h => byId.has(h.id));
+    const shaped = await this.engine.shape(meta, ordered.map(h => byId.get(h.id)!), shape, this.ctx);
+    return shaped.map((s, i) => Object.assign(s, { _score: Math.round(ordered[i].score * 1e6) / 1e6 }));
   }
 
   verify(idOrUnique: unknown, password: string): Promise<boolean> {
@@ -849,6 +932,16 @@ function attachNamespaces(client: Record<string, unknown>, core: Core, ctx: Ctx)
     storage: { get: () => (ctx === undefined ? db.storage : db.storage.as(ctx)), enumerable: false },
     search: { get: () => db.search, enumerable: false },
     graph: { get: () => (ctx === undefined ? db.graph : db.graph.as(ctx)), enumerable: false },
+    ai: {
+      get: (): AiApi => ({
+        reindex: opts => after(() => db.ai.reindex(opts)),
+        status: () => after(() => db.ai.status()),
+        embed: (texts, opts) => after(() => db.ai.embed(texts, opts)),
+        tools: opts => after(() => db.toolsFor({ context: ctx, ...(opts ?? {}) }, core.bridge())),
+      }),
+      enumerable: false,
+    },
+    ask: { value: (question: string, opts: AskOptions = {}) => after(() => db.askWith(question, opts, ctx, core.bridge())), enumerable: false },
   });
 }
 
@@ -965,9 +1058,16 @@ export interface SimpleModel<S, N extends keyof S> {
   /** Change the record the unique value names, or add it if there is none */
   upsert(unique: IdOrUnique<S, N>, data: UpsertInput<S, N>): Promise<SimpleRow<S, N>>;
   /** Full-text search over the fields marked search; best first, each with _score */
+  /**
+   * Search, best first, each with _score. mode 'text': words (BM25) over the fields marked
+   * search; 'semantic': meaning, nearest vectors of the fields marked embed; 'hybrid' (default
+   * when the model has embed fields): both, fused with reciprocal rank fusion. where, RLS, soft
+   * deletes apply to every mode. Above 10 000 vectors the nearest ones are found with HNSW
+   * (approximate); exact: true compares every vector.
+   */
   search<P extends WithPath<S, N> = never>(
     text: string,
-    opts?: { where?: Filter<S, N>; limit?: number; skip?: number; with?: P[]; mode?: 'text' }
+    opts?: { where?: Filter<S, N>; limit?: number; skip?: number; with?: P[]; mode?: 'text' | 'semantic' | 'hybrid'; /** Compare every vector even above the HNSW threshold */ exact?: boolean }
   ): Promise<(Selected<S, N, never, P> & { _score: number })[]>;
   /** Check a password field (false for a wrong password or a missing record; same time either way) */
   verify(idOrUnique: IdOrUnique<S, N>, password: string): Promise<boolean>;
@@ -1004,6 +1104,10 @@ export interface SimpleDbBase<S> {
   readonly graph: Graph;
   /** The Antopus instance underneath (SQL, collections, policies ...) */
   readonly $db: Antopus;
+  /** The AI layer: reindex(), status(), embed(), tools() */
+  readonly ai: AiApi;
+  /** Ask a question about the data; the chat model uses tools that run with this client's context */
+  ask(question: string, opts?: AskOptions): Promise<AskResult>;
 }
 
 /** What antopus() returns: a client per model (db.user, db.post ...) and the database methods */

@@ -405,6 +405,7 @@ export function parseFieldString(model: string, name: string, text: string): Par
   if ((config.unique || config.index) && (kind === 'json' || kind === 'bytes' || kind === 'file' || kind === 'password')) fail(`a ${typeWord} field cannot be ${config.unique ? 'unique' : 'indexed'}`);
   if ((search || embed) && !textual && kind !== 'enum') fail(`only string and text fields can be ${embed ? 'embedded' : 'searched'}`);
   if (embed && kind === 'enum') fail('only string and text fields can be embedded');
+  if (embed && encrypted) fail('an encrypted field cannot be embedded: its embedding would leak what the encryption hides');
   if (lookup && !encrypted) fail('"lookup" goes with "encrypted" (encrypted lookup)');
   if (encrypted && !textual && kind !== 'json') fail('only string, text and json fields can be encrypted');
   if ((validate.email || validate.url || validate.regex) && !textual) fail('email, url and regex are for string and text fields');

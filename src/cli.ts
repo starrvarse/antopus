@@ -29,6 +29,13 @@ async function main() {
   const args = process.argv.slice(2);
   const key = takeKey(args);
 
+  if (args[0] === 'mcp') {
+    // Loaded only for this command; stdout is kept for the protocol
+    const { runMcpCli } = await import('./ai/mcp-cli.js');
+    await runMcpCli(args.slice(1), key);
+    return;
+  }
+
   if (args[0] === 'compact') {
     const file = path.resolve(args[1] ?? adoptDefaultDatabase());
     console.log(`Compacting ${file} (make sure nothing else has it open)...`);
@@ -47,6 +54,8 @@ Usage:
   npx antopus [dbPath] [options]
   npx antopus studio [dbPath] [options]
   npx antopus compact [dbPath]        shrink the file to the size of its data (close it first)
+  npx antopus mcp <dbPath> [--write]  serve the database to AI tools over MCP (see: npx antopus mcp --help)
+  npx antopus mcp --install [dbPath]  register it with Claude Code, Cursor, VS Code and Claude Desktop
   npx antopus studio <dbPath> --key <key>   open an encrypted database
 
   dbPath defaults to ${defaultDatabasePath()}
@@ -121,6 +130,7 @@ Examples:
 main().catch(err => {
   // For encryption problems the message says it all (and what to do); no stack trace
   if (err instanceof EncryptionError) console.error(`Antopus: ${err.message} [${err.code}]`);
+  else if (err?.name === 'AiError') console.error(`Antopus: ${err.message}`);
   else console.error('Failed to start Antopus Studio:', err);
   process.exit(1);
 });

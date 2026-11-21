@@ -1243,6 +1243,37 @@ export class Graph {
     });
   }
 
+  // ---------- AI: embeddings and search ----------
+
+  /**
+   * Embed a property for semantic search, automatically: every record that has it (of one
+   * label, or of all) gets a vector of its text, now and on every later push/set, and the text
+   * is indexed for word search too. Safe to call on every start (nothing happens the second
+   * time). Embedding happens before a write takes the lock; when it fails, the record is saved
+   * and embedded later (see db.ai.reindex()).
+   */
+  async indexProperty(name: string, opts: { label?: string } = {}): Promise<{ name: string; created: boolean }> {
+    checkPropName(name, 'indexProperty');
+    if (!isPlainObject(opts)) throw new GraphError('VALIDATION', 'indexProperty: options must be { label? }');
+    for (const k of Object.keys(opts)) if (k !== 'label') throw new GraphError('VALIDATION', `indexProperty: unknown option "${k}" (use label)`);
+    if (opts.label !== undefined) checkLabel(opts.label, 'indexProperty');
+    const ai = await this.store.aiLoader?.();
+    if (!ai) throw new GraphError('VALIDATION', 'indexProperty needs the AI layer, which this graph is not connected to');
+    return ai.indexProperty(name, opts.label === undefined ? {} : { label: opts.label });
+  }
+
+  /**
+   * Search records by text over the properties given to indexProperty(): words (BM25) and
+   * meaning (nearest vectors), fused with reciprocal rank fusion; best first, each with _score.
+   * labels and where narrow the records first (same filters as find); row-level security
+   * applies. mode: 'hybrid' (default), 'semantic' or 'text'.
+   */
+  async search(query: { query: string; labels?: string | string[]; where?: GraphFilter; limit?: number; mode?: 'hybrid' | 'semantic' | 'text'; property?: string }): Promise<(GraphRecord & { _score: number })[]> {
+    const ai = await this.store.aiLoader?.();
+    if (!ai) throw new GraphError('VALIDATION', 'search needs the AI layer, which this graph is not connected to');
+    return ai.graphSearch(this, query);
+  }
+
   /**
    * @internal Every value of a property (of one label, or all), with its record: read from the
    * value index, so it costs the number of records that have the property. Visible records only.
