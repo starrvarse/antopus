@@ -119,7 +119,21 @@ No `node-gyp`. No native binaries. No server to run. `npm install` and go.
 npm install @bigsur/antopus      # or: pnpm add @bigsur/antopus · bun add @bigsur/antopus
 ```
 
-Requires Node.js **20.15+**. Ships ESM and CommonJS builds with type definitions.
+Requires Node.js **20.15+**. Ships ESM and CommonJS builds (minified, with source maps) with type definitions.
+
+| Import | What |
+|---|---|
+| `@bigsur/antopus` | everything: `antopus()`, `Antopus`, SQL, ORM, graph, kv, search, encryption, AI options |
+| `@bigsur/antopus/search` | full-text search on its own: `SearchEngine`, analyzers, the `/es` HTTP handler, geo, HNSW |
+| `@bigsur/antopus/graph` | `Graph`, `GraphError` and the graph types |
+| `@bigsur/antopus/ai` | embedders, chat models, `McpServer`, `serveStdio` / `serveHttp`, MCP config helpers |
+| `@bigsur/antopus/studio` | `StudioServer`, `startStudio({ path })` |
+
+Each works with `import` and `require`, and with TypeScript's `node16`, `nodenext` and `bundler`
+module resolution. The entry points share their code (a class is the same class through any of
+them, so `instanceof` works across them). The Studio, the AI engine, its tools, `db.ask` and the
+MCP server are separate files that are loaded only when first used: importing the package does
+not load them.
 
 ## Quickstart
 
@@ -1185,21 +1199,65 @@ Files are served with `Content-Security-Policy: sandbox`, so uploaded HTML or SV
 
 ## Studio
 
-A built-in web console to browse tables, edit cells inline, run SQL, try search queries with highlighted results and facets, and manage storage buckets with drag-and-drop uploads.
+A built-in web console: an overview of the database, tables with inline cell editing, the SQL
+console with **EXPLAIN** (the plan without running the query), views, the **graph** drawn as
+records and relationships (click a record to open its neighbours, show or hide labels), a
+**property browser** (labels, their properties with types, counts and coverage, relationship
+kinds), **semantic search** over every vector index (works offline with the built-in `basic()`
+embedder), a **key-value browser** (namespaces, keys by prefix, values, delete), search indexes
+with highlighted results and facets, and storage buckets with uploads. Everything is served by
+the one local server: no CDN, no external files.
 
 ```bash
 npx antopus                              # the default database
 npx antopus ./app.arifdb                     # any file
 npx antopus studio ./app.arifdb --port 8080
+npx antopus studio ./vault.arifdb            # encrypted, no key given: the page asks for it
 ```
 
-Or start it with your app:
+Or start it with your app (the Studio code is loaded only when this option is on):
 
 ```typescript
 const db = new Antopus({ path: './app.arifdb', studio: true });   // http://localhost:5555, or studio: { port: 8080 }
+
+import { startStudio } from '@bigsur/antopus/studio';
+const studio = await startStudio({ path: './app.arifdb', port: 8080 });   // studio.url, studio.close()
 ```
 
 Studio can stay open while your app runs. Tables and rows your app writes show up without a restart.
+
+**Encrypted files.** With `--key` / `ANTOPUS_KEY` the file opens at once. Without, Studio starts
+locked and its page asks for the key: the browser sends it once to the local server and keeps it
+nowhere (not in storage, cookies or the URL); a wrong key costs a one-second pause. The key is
+only accepted from this machine, never over the network.
+
+**Safety.** Studio has no login: it listens on `localhost` by default and warns when told to
+listen elsewhere. It refuses requests whose `Host` is not this machine (DNS rebinding) and writes
+that come from another site (`Origin` / `Sec-Fetch-Site`), sends no CORS headers unless you set
+`cors`, caps request bodies, and checks every table, view, label, property, index and key name
+against what exists before using it. The graph views read through `db.graph`, so graph policies
+apply: a record a policy hides does not appear in the picture, in neighbour lists, counts or
+search results. Internal `_antopus_` tables are not shown as tables.
+
+## Command line
+
+```bash
+npx antopus [studio] [file]            # the Studio (default command)
+npx antopus mcp <file> [--write]       # MCP server for AI tools (npx antopus mcp --help)
+npx antopus check <file>               # read everything, report problems (exit 2 if any)
+npx antopus backup <file> <target>     # consistent copy while apps write
+npx antopus restore <backup> <target> [--force] [--key-file <file>]
+npx antopus upgrade <file>             # a 0.2.x file to format 2 (keeps <file>.v1.bak)
+npx antopus encrypt <file> --key <key> # or --auto-key for a key file in your data folder
+npx antopus decrypt <file> --key <key>
+npx antopus compact <file>
+npx antopus verify                     # check this installed package against its release signature
+npx antopus about [file] [--json]      # version, signature, format (of a file: from its header)
+```
+
+Every command has `--help`. Keys go in `--key <key>` or, better, the `ANTOPUS_KEY` environment
+variable. Exit codes: 0 done, 1 failed (with the reason, no stack trace), 2 found a problem
+(`check`) or not signed (`verify`).
 
 ---
 
@@ -1311,7 +1369,7 @@ src/
 ```bash
 npm install
 npm test          # node:test suite (tsx), including multi-process tests
-npm run build     # tsup → dist/ (ESM + CJS + .d.ts)
+npm run build     # tsup → dist/ (ESM, split into chunks, minified, .d.ts); then dist/cjs/ (CommonJS, same layout)
 npm run bench     # benchmarks
 ```
 

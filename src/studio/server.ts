@@ -1,5 +1,8 @@
+// Antopus · © 2026 Arif Hussain · BigSur Corp. · All rights reserved
 import * as http from 'node:http';
 import type { Antopus } from '../index.js';
+import { handleApi, safeJson, StudioError } from './api.js';
+import { EXTRA_ICON_PATHS, lockedPage, studioExtraCss, studioExtraHtml, studioExtraScript, studioExtraSidebar, studioViewsSidebar } from './ui.js';
 import { SIGNATURE } from '../identity.js';
 import { SQL_RESERVED_WORDS } from '../parser/sql.js';
 import { createStorageHandler, StorageHandler } from '../blob/http.js';
@@ -8,8 +11,21 @@ import { STORAGE_TABLE_PREFIX } from '../blob/storage.js';
 import { SEARCH_TABLE_PREFIX } from '../search/engine.js';
 import { GRAPH_TABLE_PREFIX } from '../graph/store.js';
 
-/** Internal tables (storage files, search indexes, the graph) are not shown as tables */
-const isInternalTable = (name: string) => name.startsWith(STORAGE_TABLE_PREFIX) || name.startsWith(SEARCH_TABLE_PREFIX) || name.startsWith(GRAPH_TABLE_PREFIX);
+/**
+ * Internal tables (storage files, search indexes, the graph, and every other _antopus_ system
+ * table: key-value, vectors, history, change feed ...) are not shown or edited as tables; they
+ * have their own views (Storage, Search, Graph, Key-value) or are bookkeeping.
+ */
+const isInternalTable = (name: string) =>
+  name.startsWith(STORAGE_TABLE_PREFIX) || name.startsWith(SEARCH_TABLE_PREFIX) || name.startsWith(GRAPH_TABLE_PREFIX) || name.startsWith('_antopus_');
+
+/** Host names that mean this machine (the Host header is checked against them, see guard()) */
+const LOOPBACK_HOST = /^(localhost|127(\.\d{1,3}){3}|\[::1\]|::1|\[::ffff:127(\.\d{1,3}){3}\])$/i;
+const isLoopbackAddress = (a: string | undefined) => !!a && /^(127(\.\d{1,3}){3}|::1|::ffff:127(\.\d{1,3}){3})$/i.test(a);
+/** Most bytes a JSON body of the API may have (uploads to storage stream and have their own limits) */
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
+/** A key sent to unlock an encrypted database is small */
+const MAX_KEY_BODY_BYTES = 4096;
 import { RecordCodec } from '../storage/record.js';
 import type { TableSchema } from '../engine/catalog.js';
 import type { BTreeKey } from '../btree/btree.js';
@@ -33,6 +49,13 @@ export interface StudioOptions {
    * specific sites call it, or `true` to allow any origin — only do that behind your own auth.
    */
   cors?: boolean | string | string[];
+  /**
+   * @internal For an encrypted database opened without its key (see startStudio): the page asks
+   * for the key and this opens the database with it. Until then every API call is refused.
+   */
+  unlock?: (key: string) => Promise<Antopus>;
+  /** @internal The file the locked page names */
+  lockedFile?: string;
 }
 
 /**
@@ -67,6 +90,7 @@ const ICON_PATHS: Record<string, string> = {
   chevronRight: '<path d="M9 6l6 6-6 6"/>',
   chevronsLeft: '<path d="M12 6l-6 6 6 6M18 6l-6 6 6 6"/>',
   chevronsRight: '<path d="M6 6l6 6-6 6M12 6l6 6-6 6"/>',
+  ...EXTRA_ICON_PATHS,
 };
 
 const ICONS: Record<string, string> = Object.fromEntries(
@@ -77,25 +101,149 @@ const ICONS: Record<string, string> = Object.fromEntries(
 );
 
 function icon(name: keyof typeof ICON_PATHS): string {
-  return ICONS[name];
+  return ICONS[name] ?? '';
 }
 
 export class StudioServer {
-  private db: Antopus;
+  private current: Antopus | null;
   private server: http.Server | null = null;
-  private storageHandler: StorageHandler;
-  private searchHandler: SearchHandler;
+  private handlers: { storage: StorageHandler; search: SearchHandler } | null = null;
   public port: number;
   public host: string;
   private cors?: boolean | string | string[];
+  private unlocker: ((key: string) => Promise<Antopus>) | null;
+  private unlockFile: string;
+  /** One unlock attempt at a time; a wrong key costs a pause, so keys cannot be tried quickly */
+  private unlocking: Promise<unknown> = Promise.resolve();
 
-  constructor(db: Antopus, options?: StudioOptions) {
-    this.db = db;
+  /**
+   * @param db the database to show, or null with options.unlock for an encrypted database whose
+   *   key the page asks for
+   */
+  constructor(db: Antopus | null, options?: StudioOptions) {
+    if (!db && !options?.unlock) throw new TypeError('StudioServer: give the database (or, for a locked one, options.unlock)');
+    this.current = db;
     this.port = options?.port ?? 5555;
     this.host = options?.host ?? 'localhost';
     this.cors = options?.cors;
-    this.storageHandler = createStorageHandler(db.storage, { basePath: '/api/storage', allowBucketManagement: true });
-    this.searchHandler = createSearchHandler(db.search, { basePath: '/es', allowIndexManagement: true });
+    this.unlocker = options?.unlock ?? null;
+    this.unlockFile = options?.lockedFile ?? '';
+  }
+
+  /** The database on show (null while an encrypted database waits for its key) */
+  get database(): Antopus | null {
+    return this.current;
+  }
+
+  /** Whether the page is waiting for the key of an encrypted database */
+  get locked(): boolean {
+    return this.current === null;
+  }
+
+  private get db(): Antopus {
+    if (!this.current) throw new StudioError(423, 'The database is locked: enter its key first');
+    return this.current;
+  }
+
+  private get storageHandler(): StorageHandler {
+    return this.api().storage;
+  }
+
+  private get searchHandler(): SearchHandler {
+    return this.api().search;
+  }
+
+  private api(): { storage: StorageHandler; search: SearchHandler } {
+    if (!this.handlers) {
+      const db = this.db;
+      this.handlers = {
+        storage: createStorageHandler(db.storage, { basePath: '/api/storage', allowBucketManagement: true }),
+        search: createSearchHandler(db.search, { basePath: '/es', allowIndexManagement: true }),
+      };
+    }
+    return this.handlers;
+  }
+
+  /** Whether the server listens on this machine only */
+  private get loopbackOnly(): boolean {
+    return LOOPBACK_HOST.test(this.host);
+  }
+
+  /** An origin the cors option lets in (only then may another site call the API) */
+  private originAllowed(origin: string): boolean {
+    const c = this.cors;
+    if (!c) return false;
+    if (c === true) return true;
+    return (Array.isArray(c) ? c : [c]).includes(origin);
+  }
+
+  /**
+   * Refuse requests a browser makes on behalf of another site, before anything runs:
+   * - DNS rebinding: when Studio listens on this machine only, the Host header must name this
+   *   machine (a page on evil.example whose name is pointed at 127.0.0.1 sends Host:
+   *   evil.example, and is refused);
+   * - cross-site requests (CSRF): a request that changes anything and says it comes from
+   *   another origin (Origin, or Sec-Fetch-Site cross-site / same-site) is refused, unless the
+   *   cors option lets that origin in. CORS being off already stops other sites from READING
+   *   answers; this stops them from SENDING writes (a form post needs no CORS).
+   * Tools that are not browsers send neither header and are not affected.
+   * Returns the reason for a refusal, or null.
+   */
+  private guard(req: http.IncomingMessage): string | null {
+    const hostHeader = req.headers.host ?? '';
+    const hostname = hostHeader.replace(/:\d+$/, '');
+    if (this.loopbackOnly && !LOOPBACK_HOST.test(hostname)) {
+      return `Studio only answers to localhost, not to "${hostHeader.slice(0, 100)}"`;
+    }
+    const method = (req.method ?? 'GET').toUpperCase();
+    const origin = req.headers.origin;
+    const site = req.headers['sec-fetch-site'];
+    const sameOrigin = origin !== undefined && origin === `http://${hostHeader}`;
+    if (origin !== undefined && !sameOrigin && !this.originAllowed(origin)) {
+      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') return 'Cross-origin requests are not allowed';
+    }
+    if ((site === 'cross-site' || site === 'same-site') && !(origin && this.originAllowed(origin))) {
+      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') return 'Cross-site requests are not allowed';
+    }
+    return null;
+  }
+
+  /**
+   * POST /api/unlock { key }: open the locked database with this key. Only from this machine:
+   * the key would otherwise cross the network in plain HTTP. The key is used once and not kept
+   * (the database keeps only the keys it derives from it).
+   */
+  private async unlock(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    if (!this.unlocker || this.current) throw new StudioError(409, 'The database is not locked');
+    if (!isLoopbackAddress(req.socket.remoteAddress) || !LOOPBACK_HOST.test((req.headers.host ?? '').replace(/:\d+$/, ''))) {
+      throw new StudioError(403, 'The key is only accepted from this machine (over the network it would travel in plain HTTP)');
+    }
+    const origin = req.headers.origin;
+    if (origin !== undefined && origin !== `http://${req.headers.host}`) throw new StudioError(403, 'The key is only accepted from the Studio page itself');
+    const body = safeJson((await this.readBody(req, MAX_KEY_BODY_BYTES)) || '{}', 'The request') as Record<string, unknown>;
+    const key = body?.key;
+    if (typeof key !== 'string' || key === '') throw new StudioError(400, 'Enter the key or passphrase');
+    const attempt = this.unlocking.then(async () => {
+      if (this.current) return this.current;
+      try {
+        const db = await this.unlocker!(key);
+        this.current = db;
+        return db;
+      } catch (err) {
+        // A wrong key costs a second, so guessing is slow
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        throw err;
+      }
+    });
+    this.unlocking = attempt.catch(() => {});
+    try {
+      await attempt;
+    } catch (err: any) {
+      const code = err?.code ? ` [${err.code}]` : '';
+      throw new StudioError(err?.code === 'WRONG_KEY' || err?.code === 'BAD_KEY' ? 401 : 400, `${err?.message ?? String(err)}${code}`);
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ unlocked: true }));
   }
 
   /** The Access-Control-Allow-Origin value for a request, or null to send no CORS headers. */
@@ -128,9 +276,53 @@ export class StudioServer {
           return;
         }
 
+        const refused = this.guard(req);
+        if (refused) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: refused }));
+          return;
+        }
+
         const url = new URL(req.url ?? '/', `http://${this.host}:${this.port}`);
+        // Every answer: no framing by other sites, no guessing of content types
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
 
         try {
+          if (url.pathname === '/api/unlock' && req.method === 'POST') {
+            await this.unlock(req, res);
+            return;
+          }
+          if (url.pathname === '/api/session') {
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ locked: this.locked, file: this.locked ? null : this.db.path }));
+            return;
+          }
+          if (this.locked) {
+            if (url.pathname.startsWith('/api/') || url.pathname === '/es' || url.pathname.startsWith('/es/')) throw new StudioError(423, 'The database is locked: enter its key first');
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.end(lockedPage(icon, this.unlockFile));
+            return;
+          }
+
+          // API added in 0.3.0 (overview, views, EXPLAIN, graph, semantic search, key-value)
+          if (
+            await handleApi({
+              db: this.db,
+              req,
+              res,
+              url,
+              body: async () => {
+                const parsed = safeJson((await this.readBody(req)) || '{}', 'The request body');
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new StudioError(400, 'The request body must be a JSON object');
+                return parsed as Record<string, unknown>;
+              },
+              isInternal: isInternalTable,
+            })
+          ) {
+            return;
+          }
+
           // API: Blob storage (buckets & files)
           if (url.pathname === '/api/storage' || url.pathname.startsWith('/api/storage/')) {
             await this.storageHandler(req, res);
@@ -409,8 +601,9 @@ export class StudioServer {
             res.destroy(err);
             return;
           }
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: err.message }));
+          // Refusals of the request itself say so (400, 404, 423 ...); anything else is a 500
+          res.writeHead(err instanceof StudioError ? err.status : 500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: err?.message ?? String(err) }));
         }
       });
 
@@ -462,7 +655,10 @@ export class StudioServer {
     return false;
   }
 
-  private readBody(req: http.IncomingMessage, maxBytes = 16 * 1024 * 1024): Promise<string> {
+  private readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string> {
+    // A body announced as too big is refused before any of it is read (and the answer says why)
+    const announced = Number(req.headers['content-length']);
+    if (Number.isFinite(announced) && announced > maxBytes) return Promise.reject(new StudioError(413, `Request body exceeds the ${maxBytes}-byte limit`));
     return new Promise((resolve, reject) => {
       let data = '';
       let size = 0;
@@ -470,7 +666,7 @@ export class StudioServer {
         size += chunk.length;
         if (size > maxBytes) {
           req.destroy();
-          reject(new Error(`Request body exceeds the ${maxBytes}-byte limit`));
+          reject(new StudioError(413, `Request body exceeds the ${maxBytes}-byte limit`));
           return;
         }
         data += chunk;
@@ -521,7 +717,7 @@ export class StudioServer {
       --sheet-head: #f5f6f8;
       --sheet-readonly: #fafbfc;
 
-      --radius: 3px;
+      --radius: 0;
       --control-h: 28px;
       --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
     }
@@ -855,7 +1051,7 @@ export class StudioServer {
       font-size: 11px;
       line-height: 16px;
       padding: 0 5px;
-      border-radius: 2px;
+      border-radius: 0;
       background: var(--badge-bg);
       color: var(--badge-text);
       font-variant-numeric: tabular-nums;
@@ -968,7 +1164,7 @@ export class StudioServer {
       font-size: 12px;
       background: var(--badge-bg);
       padding: 1px 5px;
-      border-radius: 2px;
+      border-radius: 0;
       color: var(--primary);
       max-width: 320px;
       overflow: hidden;
@@ -1266,7 +1462,7 @@ export class StudioServer {
       font-size: 12px;
       background: var(--badge-bg);
       padding: 1px 5px;
-      border-radius: 2px;
+      border-radius: 0;
     }
 
     .stat-row {
@@ -1321,7 +1517,6 @@ export class StudioServer {
       border-left: 3px solid var(--primary);
       border-radius: var(--radius);
       font-size: 12.5px;
-      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
       animation: toast-in 0.16s ease-out;
     }
 
@@ -1394,13 +1589,12 @@ export class StudioServer {
     .modal-card {
       background: var(--bg-surface);
       border: 1px solid var(--border-strong);
-      border-radius: 4px;
+      border-radius: 0;
       width: 440px;
       max-width: calc(100vw - 32px);
       max-height: 76vh;
       overflow: auto;
       padding: 16px;
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
     }
 
     .modal-card h2 {
@@ -1510,7 +1704,7 @@ export class StudioServer {
     .crumb {
       cursor: pointer;
       padding: 1px 4px;
-      border-radius: 2px;
+      border-radius: 0;
       color: var(--text-muted);
     }
 
@@ -1573,7 +1767,7 @@ export class StudioServer {
     .progress {
       height: 4px;
       background: var(--badge-bg);
-      border-radius: 2px;
+      border-radius: 0;
       overflow: hidden;
     }
 
@@ -1729,7 +1923,7 @@ export class StudioServer {
     .hit-snippet mark, .hit-title mark {
       background: #fde68a;
       color: #111827;
-      border-radius: 2px;
+      border-radius: 0;
       padding: 0 1px;
     }
 
@@ -1811,6 +2005,7 @@ export class StudioServer {
       border-color: var(--primary);
       outline: 2px solid var(--primary-light);
     }
+${studioExtraCss()}
   </style>
 </head>
 <body>
@@ -1826,6 +2021,7 @@ export class StudioServer {
     </div>
 
     <div class="sidebar-menu">
+${studioExtraSidebar(icon)}
       <div class="menu-group-header">
         <span>Tables</span>
         <button class="icon-btn" onclick="openCreateTableModal()" title="New table">${icon('plus')}</button>
@@ -1833,6 +2029,7 @@ export class StudioServer {
       <div id="sidebarTablesList">
         <div class="empty-hint">No tables yet</div>
       </div>
+${studioViewsSidebar()}
 
       <div class="menu-group-header" style="margin-top: 14px;">
         <span>Storage</span>
@@ -1947,7 +2144,10 @@ export class StudioServer {
           <div id="sqlError" class="msg error"></div>
           <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
             <span id="sqlExecutionMeta" class="panel-hint">Ctrl + Enter to run</span>
-            <button class="btn btn-primary" onclick="runSql()">${icon('play')}<span>Run</span></button>
+            <div style="display: flex; gap: 8px;">
+              <button class="btn" onclick="explainSql()" title="Show the plan without running the query">${icon('plan')}<span>Explain</span></button>
+              <button class="btn btn-primary" onclick="runSql()">${icon('play')}<span>Run</span></button>
+            </div>
           </div>
         </div>
         <div class="table-container" style="margin-top: 12px;">
@@ -2038,6 +2238,7 @@ export class StudioServer {
           <aside class="search-facets" id="searchFacets"></aside>
         </div>
       </div>
+${studioExtraHtml(icon)}
     </div>
   </main>
 
@@ -2280,11 +2481,10 @@ export class StudioServer {
       await fetchTables();
       await fetchBuckets();
       await fetchIndexes();
-      if (tablesMeta.length === 0 && bucketsMeta.length > 0) {
-        selectBucket(bucketsMeta[0].name);
-      } else if (tablesMeta.length === 0 && indexesMeta.length > 0) {
-        selectIndex(indexesMeta[0].name);
-      }
+      await fetchViews();
+      // The page opens on the overview; #graph, #kv ... open that view instead
+      const start = location.hash.slice(1);
+      showPanel(PANELS.includes(start) && start !== 'viewdef' ? start : 'overview');
     }
 
     async function fetchTables() {
@@ -2319,7 +2519,7 @@ export class StudioServer {
       }
       tablesMeta.forEach(t => {
         const item = document.createElement('div');
-        item.className = 'nav-item' + (!currentBucket && !currentIndex && currentTable === t.name ? ' active' : '');
+        item.className = 'nav-item' + (!currentBucket && !currentIndex && !currentPanel && currentTable === t.name ? ' active' : '');
         item.innerHTML = ICONS.table + '<span></span><span class="row-count"></span>';
         item.children[1].textContent = t.name;
         item.children[2].textContent = t.rowCount;
@@ -2329,7 +2529,7 @@ export class StudioServer {
     }
 
     async function selectTable(name) {
-      if (currentBucket || currentIndex) showTableMode();
+      if (currentBucket || currentIndex || currentPanel) showTableMode();
       if (currentTable !== name) {
         sheet.active = null;
         sheet.page = 0;
@@ -3407,6 +3607,7 @@ export class StudioServer {
         document.getElementById('view-' + v).style.display = 'none';
       });
       document.getElementById('view-search').style.display = 'none';
+      leavePanel();
       document.getElementById('view-storage').style.display = 'block';
       document.querySelector('.content-body').classList.remove('fill');
     }
@@ -3414,6 +3615,7 @@ export class StudioServer {
     function showTableMode() {
       currentBucket = null;
       currentIndex = null;
+      leavePanel();
       document.getElementById('view-storage').style.display = 'none';
       document.getElementById('view-search').style.display = 'none';
       document.querySelector('.segmented-tabs-bar').style.display = 'flex';
@@ -3886,11 +4088,13 @@ export class StudioServer {
     function renderSidebarIndexes() {
       const container = document.getElementById('sidebarIndexesList');
       container.innerHTML = '';
-      if (indexesMeta.length === 0) {
+      if (!indexesMeta.some(ix => !ix.name.startsWith('antopus-g-'))) {
         container.innerHTML = '<div class="empty-hint">No search indexes yet</div>';
         return;
       }
       indexesMeta.forEach(ix => {
+        // The word indexes of graph properties are part of semantic search, not shown here
+        if (ix.name.startsWith('antopus-g-')) return;
         const item = document.createElement('div');
         item.className = 'nav-item' + (currentIndex === ix.name ? ' active' : '');
         item.innerHTML = ICONS.search + '<span></span><span class="row-count"></span>';
@@ -3909,6 +4113,7 @@ export class StudioServer {
       ['records', 'schema', 'sql', 'rls', 'metrics', 'storage'].forEach(v => {
         document.getElementById('view-' + v).style.display = 'none';
       });
+      leavePanel();
       document.getElementById('view-search').style.display = 'block';
       document.querySelector('.content-body').classList.remove('fill');
     }
@@ -4281,6 +4486,8 @@ export class StudioServer {
         runSql();
       }
     });
+
+${studioExtraScript()}
 
     initStudio();
   </script>

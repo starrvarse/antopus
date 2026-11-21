@@ -1314,10 +1314,12 @@ describe('Whole-database encryption', () => {
       await fill(db, 5);
       await db.close();
 
-      const none = await runCli(['studio', file, '--port', port()]);
-      assert.strictEqual(none.code, 1, none.err);
-      assert.match(none.err, /is encrypted: an encryption key is required/);
-      assert.match(none.err, /\[KEY_REQUIRED\]/);
+      // Since 0.3.0 the Studio starts locked without a key and its page asks for it (step 8);
+      // the KEY_REQUIRED text still says what is missing
+      const running = /Antopus Studio is running at/;
+      const none = await runCli(['studio', file, '--port', port()], {}, running);
+      assert.match(none.out, running, none.err);
+      assert.match(none.err, /is encrypted and no key was given \[KEY_REQUIRED\]/);
       assert.ok(!none.err.includes('    at '), 'no stack trace for a missing key');
 
       const wrong = await runCli(['studio', file, '--port', port(), '--key', 'nope']);
@@ -1325,7 +1327,6 @@ describe('Whole-database encryption', () => {
       assert.match(wrong.err, /\[WRONG_KEY\]/);
       assert.ok(!wrong.err.includes('nope'));
 
-      const running = /Antopus Studio is running at/;
       const withFlag = await runCli(['studio', file, '--port', port(), '--key', PASSPHRASE], {}, running);
       assert.match(withFlag.out, running, withFlag.err);
       const withEnv = await runCli([file, '--port', port()], { ANTOPUS_KEY: PASSPHRASE }, running);

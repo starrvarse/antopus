@@ -21,7 +21,7 @@
   "publishConfig": {
     "access": "public"
   },
-  "main": "./dist/index.cjs",
+  "main": "./dist/cjs/index.js",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -31,16 +31,57 @@
         "default": "./dist/index.js"
       },
       "require": {
-        "types": "./dist/index.d.cts",
-        "default": "./dist/index.cjs"
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
       }
-    }
+    },
+    "./search": {
+      "import": {
+        "types": "./dist/search.d.ts",
+        "default": "./dist/search.js"
+      },
+      "require": {
+        "types": "./dist/cjs/search.d.ts",
+        "default": "./dist/cjs/search.js"
+      }
+    },
+    "./graph": {
+      "import": {
+        "types": "./dist/graph.d.ts",
+        "default": "./dist/graph.js"
+      },
+      "require": {
+        "types": "./dist/cjs/graph.d.ts",
+        "default": "./dist/cjs/graph.js"
+      }
+    },
+    "./ai": {
+      "import": {
+        "types": "./dist/ai.d.ts",
+        "default": "./dist/ai.js"
+      },
+      "require": {
+        "types": "./dist/cjs/ai.d.ts",
+        "default": "./dist/cjs/ai.js"
+      }
+    },
+    "./studio": {
+      "import": {
+        "types": "./dist/studio.d.ts",
+        "default": "./dist/studio.js"
+      },
+      "require": {
+        "types": "./dist/cjs/studio.d.ts",
+        "default": "./dist/cjs/studio.js"
+      }
+    },
+    "./package.json": "./package.json"
   },
   "bin": {
     "antopus": "./dist/cli.js"
   },
   "scripts": {
-    "build": "tsup",
+    "build": "tsup && node scripts/build-cjs.mjs",
     "dev": "tsup --watch",
     "test": "tsx --test --test-reporter=spec \"src/**/*.test.ts\" \"test/**/*.test.ts\"",
     "test:security": "tsx --test --test-reporter=spec \"test/**/*.test.ts\"",
@@ -75,5 +116,21 @@
   },
   "overrides": {
     "esbuild": "0.28.2"
+  },
+  "typesVersions": {
+    "*": {
+      "search": [
+        "./dist/search.d.ts"
+      ],
+      "graph": [
+        "./dist/graph.d.ts"
+      ],
+      "ai": [
+        "./dist/ai.d.ts"
+      ],
+      "studio": [
+        "./dist/studio.d.ts"
+      ]
+    }
   }
 }

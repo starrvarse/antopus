@@ -21,7 +21,8 @@ import { OrmClient, OrmEngine, OrmHost, createClient } from './orm/client.js';
 import type { SchemaDef } from './orm/schema.js';
 import { createSimpleDb, type SimpleDb } from './orm/simple.js';
 import type { CheckSchema, SimpleSchema } from './orm/simple-types.js';
-import { StudioServer, StudioOptions } from './studio/server.js';
+// Types only: the Studio (an HTTP server with its whole web page) is loaded with import() when enabled
+import type { StudioServer, StudioOptions } from './studio/server.js';
 import { BlobStorage, StorageEngine } from './blob/storage.js';
 import { adoptDefaultDatabase } from './paths.js';
 import { upgradeIfNeeded } from './storage/upgrade.js';
@@ -254,6 +255,9 @@ export class Antopus {
   private closed = false;
   private collections: Map<string, Collection> = new Map();
   private studioServer: StudioServer | null = null;
+  /** studio option: whether the Studio should (still) run, and its start while it is loading */
+  private studioWanted = false;
+  private studioStarting: Promise<void> | null = null;
   private refreshing: Promise<void> | null = null;
   /** A refresh failed part-way: the next one reloads everything */
   private reloadAll = false;
@@ -449,17 +453,31 @@ export class Antopus {
 
     if (opts.studio) {
       const studioOpts = typeof opts.studio === 'object' ? opts.studio : {};
-      this.studioServer = new StudioServer(this, studioOpts);
-      this.initPromise.then(() => {
-        this.studioServer?.start().then(url => {
-          console.log(`\n⚡ Antopus Studio is running at: ${url}`);
-          console.log(`📁 Database: ${this.path}`);
-          console.log(`🔓 You enabled this console (studio: true). It has no authentication — keep it on this machine, or put your own auth in front of it.\n`);
-        });
-      }, () => {
-        // The database did not open, so there is nothing to show; the reason reaches the app
-        // through initPromise and every query
-      });
+      this.studioWanted = true;
+      // The Studio module is loaded only now, and only once the database is open: an app that
+      // never enables it never loads its code
+      this.studioStarting = this.initPromise.then(
+        async () => {
+          const { StudioServer } = await import('./studio/server.js');
+          if (!this.studioWanted) return;
+          const server = new StudioServer(this, studioOpts);
+          this.studioServer = server;
+          try {
+            const url = await server.start();
+            console.log(`\n⚡ Antopus Studio is running at: ${url}`);
+            console.log(`📁 Database: ${this.path}`);
+            console.log(`🔓 You enabled this console (studio: true). It has no authentication — keep it on this machine, or put your own auth in front of it.\n`);
+          } catch (err) {
+            // A Studio that cannot start (port taken ...) does not take the app down with it
+            if (this.studioServer === server) this.studioServer = null;
+            console.error(`Antopus Studio could not start: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        },
+        () => {
+          // The database did not open, so there is nothing to show; the reason reaches the app
+          // through initPromise and every query
+        }
+      );
     }
   }
 
@@ -1623,6 +1641,8 @@ export class Antopus {
 
   private async closeNow(): Promise<void> {
     if (this.closed) return;
+    this.studioWanted = false;
+    if (this.studioStarting) await this.studioStarting.catch(() => {});
     if (this.studioServer) {
       await this.studioServer.stop();
       this.studioServer = null;
